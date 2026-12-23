@@ -1,0 +1,42 @@
+{
+  "name": "gau-solid-example",
+  "type": "module",
+  "version": "0.0.1",
+  "private": true,
+  "packageManager": "bun@1.4.2",
+  "engines": {
+    "node": ">=24.21.0"
+  },
+  "scripts": {
+    "dev": "vp dev",
+    "build": "vp build",
+    "preview": "vp preview",
+    "check": "tsgo --noEmit --skipLibCheck -p tsconfig.json",
+    "db:push": "drizzle-kit push",
+    "db:studio": "drizzle-kit studio"
+  },
+  "dependencies": {
+    "@libsql/client": "^0.18.0",
+    "@rttnd/gau": "workspace:*",
+    "@solidjs/router": "2.0.1",
+    "@solidjs/web": "2.0.3",
+    "drizzle-orm": "1.0.0-rc.6",
+    "solid-js": "2.0.3",
+    "uuid": "^14.0.2",
+    "vite": "catalog:"
+  },
+  "devDependencies": {
+    "@iconify-json/mdi": "^1.2.3",
+    "@iconify-json/ph": "^1.2.2",
+    "@types/node": "^24.19.0",
+    "@solidjs/vite-plugin": "3.0.1",
+    "@unocss/preset-icons": "^66.10.5",
+    "@unocss/vite": "^66.10.5",
+    "@unocss/reset": "^66.10.5",
+    "drizzle-kit": "1.0.0-rc.6",
+    "filesystem-routing": "0.5.0",
+    "unocss": "^66.10.5",
+    "vite-plus": "catalog:",
+    "zod": "^4.6.5"
+  }
+}

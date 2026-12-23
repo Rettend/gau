@@ -1,88 +1,180 @@
-import type { Adapter } from '../../../src/core'
+import type { Adapter } from '../../../src'
+import { mkdtempSync, rmdirSync, unlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createClient } from '@libsql/client'
 import Database from 'better-sqlite3'
-import { sql } from 'drizzle-orm'
+import { getTableName, sql } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/better-sqlite3'
 import { drizzle as drizzleLibsql } from 'drizzle-orm/libsql'
 import { integer, snakeCase, text } from 'drizzle-orm/sqlite-core'
-import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test'
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vite-plus/test'
 import { DrizzleAdapter } from '../../../src/adapters/drizzle'
+import { createAuth } from '../../../src/core/createAuth'
+import { applySignIn } from '../../../src/core/handlers/signIn'
+import { GitHub, Google } from '../../../src/oauth'
+import { sessionRevocationTests } from '../sessionRevocation'
 import { verificationTests } from '../verification'
+import { unlinkTests } from '../unlink'
+import { signInTests } from '../signIn'
+import { schemaSql } from './schemaSql'
+import {
+  accounts as accountsTable,
+  users as usersTable,
+  verification as verificationTable,
+} from './sqlite.schema.fixture'
+import { createUserWithAccount, linkAccount, updateAccount } from '../accounts'
 
-const verificationTable = snakeCase.table('verification', {
-  id: text().primaryKey(),
-  value: text().notNull(),
-  expiresAt: integer().notNull(),
-  version: integer().notNull(),
-})
-
-const usersTable = snakeCase.table('auth_users', {
+const tables = { users: usersTable, accounts: accountsTable, verification: verificationTable }
+const rolelessUsers = snakeCase.table(getTableName(usersTable), {
   id: text().primaryKey(),
   name: text(),
-  email: text().unique(),
+  email: text(),
   image: text(),
   emailVerified: integer({ mode: 'boolean' }),
+  sessionVersion: integer().notNull().default(0),
   createdAt: integer({ mode: 'timestamp' }).notNull(),
   updatedAt: integer({ mode: 'timestamp' }).notNull(),
 })
 
-const accountsTable = snakeCase.table('auth_accounts', {
-  userId: text().notNull().references(() => usersTable.id, { onDelete: 'cascade' }),
-  provider: text().notNull(),
-  providerAccountId: text().notNull(),
-  type: text(),
-  refreshToken: text(),
-  accessToken: text(),
-  expiresAt: integer(),
-  tokenType: text(),
-  scope: text(),
-  idToken: text(),
+let ddl: string[]
+beforeAll(async () => {
+  ddl = await schemaSql('sqlite', new URL('./sqlite.schema.fixture.ts', import.meta.url))
 })
+
+function sqliteSchemaTests(
+  getAdapter: () => Adapter,
+  getDb: () => ReturnType<typeof drizzle> | ReturnType<typeof drizzleLibsql>,
+) {
+  signInTests(getAdapter, () => DrizzleAdapter(getDb(), tables))
+
+  it('rolls back user creation when the first account insert fails', async () => {
+    const adapter = getAdapter()
+    const identity = { provider: 'github', providerAccountId: 'already-owned' }
+    const owner = await createUserWithAccount(adapter, { email: 'owner@example.com' }, identity)
+    await expect(
+      createUserWithAccount(adapter, { id: 'orphan', email: 'orphan@example.com' }, identity),
+    ).rejects.toThrow()
+    expect(await adapter.getUser('orphan')).toBeNull()
+    expect(await adapter.getUserByEmail('orphan@example.com')).toBeNull()
+    expect(await adapter.getUserByAccount(identity.provider, identity.providerAccountId)).toMatchObject({
+      id: owner.id,
+    })
+  })
+
+  it('enforces normalized email uniqueness and defaults the session version in the database', async () => {
+    const adapter = getAdapter()
+    const row = await getDb()
+      .insert(usersTable)
+      .values({
+        id: 'owner',
+        email: ' Owner@Example.COM ',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      })
+      .returning()
+      .get()
+    expect(row).toMatchObject({ sessionVersion: 0, nickname: 'New user' })
+    expect(await adapter.getUserByEmail('owner@example.com')).toMatchObject({ id: 'owner' })
+    await expect(adapter.createUser({ email: 'owner@example.com' })).rejects.toThrow()
+    const extra = { id: 'owner', role: 'admin', nickname: 'Custom' }
+    expect(await adapter.updateUser(extra)).toMatchObject(extra)
+  })
+}
 
 describe('sqlite drizzle adapter with better-sqlite3', () => {
   let db: ReturnType<typeof drizzle>
   let adapter: Adapter
   let client: Database.Database
-  verificationTests(() => adapter.verification!)
+  verificationTests(() => adapter.verification)
+  sqliteSchemaTests(
+    () => adapter,
+    () => db,
+  )
+  sessionRevocationTests(() => adapter)
+  unlinkTests(
+    () => adapter,
+    () => DrizzleAdapter(db, tables),
+  )
 
-  beforeEach(async () => {
+  beforeEach(() => {
     client = new Database(':memory:')
     db = drizzle({ client })
-    db.run(sql`
-      CREATE TABLE "auth_users" (
-        "id" text PRIMARY KEY NOT NULL,
-        "name" text,
-        "email" text,
-        "image" text,
-        "email_verified" integer,
-        "created_at" integer NOT NULL,
-        "updated_at" integer NOT NULL
-      );
-    `)
-    db.run(sql`
-      CREATE TABLE "auth_accounts" (
-        "user_id" text NOT NULL,
-        "provider" text NOT NULL,
-        "provider_account_id" text NOT NULL,
-        "type" text,
-        "refresh_token" text,
-        "access_token" text,
-        "expires_at" integer,
-        "token_type" text,
-        "scope" text,
-        "id_token" text,
-        FOREIGN KEY ("user_id") REFERENCES "auth_users"("id") ON DELETE cascade
-      );
-    `)
-
-    db.run(sql`CREATE TABLE verification (id text PRIMARY KEY, value text NOT NULL, expires_at integer NOT NULL, version integer NOT NULL)`)
-    adapter = DrizzleAdapter(db, usersTable, accountsTable, verificationTable)
+    // gau removes a user's accounts itself, so it can't depend on this.
+    client.pragma('foreign_keys = OFF')
+    client.exec(ddl.join('\n'))
+    adapter = DrizzleAdapter(db, tables)
   })
 
-  afterEach(async () => {
-    db.run(sql`DROP TABLE IF EXISTS "auth_accounts"`)
-    db.run(sql`DROP TABLE IF EXISTS "auth_users"`)
+  afterEach(() => {
     client.close()
+  })
+
+  it('signs in with the matching account when a user has two accounts of a provider', async () => {
+    client.exec('DROP INDEX test_accounts_user_id_provider_idx')
+    const user = await adapter.createUser({})
+    await db
+      .insert(accountsTable)
+      .values(
+        ['first', 'second'].map((id) => ({
+          userId: user.id,
+          provider: 'github',
+          providerAccountId: id,
+          accessToken: id,
+        })),
+      )
+    const auth = createAuth({ adapter, providers: [], jwt: { secret: 'test-auth-secret-at-least-32-bytes' } })
+    const tokens = { accessToken: 'new' }
+    const result = await applySignIn(auth, {
+      method: 'oauth',
+      request: new Request('https://app.test/callback'),
+      providerId: 'github',
+      tokens,
+      accountTokens: tokens,
+      providerUser: { id: 'second', email: null, emailVerified: false, name: 'Owner', avatar: null, raw: {} },
+    })
+    expect(result).toMatchObject({ created: false, user: { id: user.id } })
+    const stored = await adapter.getAccounts(user.id)
+    expect(Object.fromEntries(stored.map((account) => [account.providerAccountId, account.accessToken]))).toEqual({
+      first: 'first',
+      second: 'new',
+    })
+  })
+
+  it('serializes unlink through independent connections to one SQLite file', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'gau-unlink-'))
+    const filename = join(directory, 'auth.sqlite')
+    const firstClient = new Database(filename)
+    const secondClient = new Database(filename)
+    try {
+      firstClient.exec(ddl.join('\n'))
+      const firstAdapter = DrizzleAdapter(drizzle({ client: firstClient }), tables)
+      const secondAdapter = DrizzleAdapter(drizzle({ client: secondClient }), tables)
+      const providers = [
+        GitHub({ clientId: 'id', clientSecret: 'secret' }),
+        Google({ clientId: 'id', clientSecret: 'secret' }),
+      ]
+      const jwt = { algorithm: 'HS256', secret: 'test-auth-secret-at-least-32-bytes' } as const
+      const first = createAuth({ adapter: firstAdapter, providers, jwt })
+      const second = createAuth({ adapter: secondAdapter, providers, jwt })
+      const user = await first.adapter.createUser({})
+      await linkAccount(first.adapter, { userId: user.id, provider: 'github', providerAccountId: 'gh' })
+      await linkAccount(first.adapter, { userId: user.id, provider: 'google', providerAccountId: 'gg' })
+      const results = await Promise.allSettled([
+        first.unlinkAccount(user.id, 'github'),
+        second.unlinkAccount(user.id, 'google'),
+      ])
+      expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1)
+      expect(results.filter((result) => result.status === 'rejected')).toEqual([
+        expect.objectContaining({ reason: expect.objectContaining({ code: 'CANNOT_UNLINK_LAST_ACCOUNT' }) }),
+      ])
+      expect(await first.adapter.getAccounts(user.id)).toHaveLength(1)
+    } finally {
+      firstClient.close()
+      secondClient.close()
+      unlinkSync(filename)
+      rmdirSync(directory)
+    }
   })
 
   it('createUser: should create a new user with all fields', async () => {
@@ -134,13 +226,13 @@ describe('sqlite drizzle adapter with better-sqlite3', () => {
 
   it('getUserByAccount: should retrieve a user by account', async () => {
     const createdUser = await adapter.createUser({ email: 'getbyaccount@example.com' })
-    await adapter.linkAccount({
+    await linkAccount(adapter, {
       userId: createdUser.id,
       provider: 'test-provider',
       providerAccountId: 'test-provider-id',
     })
     const user = await adapter.getUserByAccount('test-provider', 'test-provider-id')
-    expect(user).toEqual(createdUser)
+    expect(user).toMatchObject({ id: createdUser.id, email: createdUser.email })
   })
 
   it('getUserByAccount: should return null for a non-existent account', async () => {
@@ -163,36 +255,40 @@ describe('sqlite drizzle adapter with better-sqlite3', () => {
   })
 
   it('updateUser: should reject a missing user', async () => {
-    await expect(adapter.updateUser({
-      id: 'missing-user',
-      name: 'Missing',
-    })).rejects.toThrow('User not found')
+    await expect(
+      adapter.updateUser({
+        id: 'missing-user',
+        name: 'Missing',
+      }),
+    ).rejects.toThrow('User not found')
   })
 
   it('ignores roles when the user table has no role column', async () => {
-    const created = await adapter.createUser({ email: 'roleless@example.com', role: 'admin' })
+    db.run(sql`ALTER TABLE test_users DROP COLUMN role`)
+    const legacy = DrizzleAdapter(db, { ...tables, users: rolelessUsers })
+    const created = await legacy.createUser({ email: 'roleless@example.com', role: 'admin' })
     expect(created).not.toHaveProperty('role')
-    const updated = await adapter.updateUser({ id: created.id, name: 'Updated', role: 'user' })
+    const updated = await legacy.updateUser({ id: created.id, name: 'Updated', role: 'user' })
     expect(updated.name).toBe('Updated')
     expect(updated).not.toHaveProperty('role')
   })
 
   it('linkAccount: should link an account to a user', async () => {
     const user = await adapter.createUser({ email: 'link@example.com' })
-    await adapter.linkAccount({
+    await linkAccount(adapter, {
       userId: user.id,
       provider: 'test-provider',
       providerAccountId: 'test-provider-id',
     })
     const retrievedUser = await adapter.getUserByAccount('test-provider', 'test-provider-id')
-    expect(retrievedUser).toEqual(user)
+    expect(retrievedUser).toMatchObject({ id: user.id, email: user.email })
   })
 
   it('updateAccount: should update token fields for an account', async () => {
     const user = await adapter.createUser({ email: 'tokens@example.com' })
-    await adapter.linkAccount({ userId: user.id, provider: 'github', providerAccountId: 'gh1' })
+    await linkAccount(adapter, { userId: user.id, provider: 'github', providerAccountId: 'gh1' })
 
-    await adapter.updateAccount!({
+    await updateAccount(adapter, {
       userId: user.id,
       provider: 'github',
       providerAccountId: 'gh1',
@@ -205,7 +301,7 @@ describe('sqlite drizzle adapter with better-sqlite3', () => {
     })
 
     const accounts = await adapter.getAccounts(user.id)
-    const acc = accounts.find(a => a.provider === 'github' && a.providerAccountId === 'gh1')!
+    const acc = accounts.find((a) => a.provider === 'github' && a.providerAccountId === 'gh1')!
     expect(acc.accessToken).toBe('new-access')
     expect(acc.refreshToken).toBe('new-refresh')
     expect(acc.expiresAt).toBe(123456)
@@ -223,14 +319,16 @@ describe('sqlite drizzle adapter with better-sqlite3', () => {
 
   it('getAccounts: should return all accounts for a user', async () => {
     const user = await adapter.createUser({ email: 'accounts@example.com' })
-    await adapter.linkAccount({ userId: user.id, provider: 'github', providerAccountId: 'gh1' })
-    await adapter.linkAccount({ userId: user.id, provider: 'google', providerAccountId: 'gg1' })
+    await linkAccount(adapter, { userId: user.id, provider: 'github', providerAccountId: 'gh1' })
+    await linkAccount(adapter, { userId: user.id, provider: 'google', providerAccountId: 'gg1' })
     const accounts = await adapter.getAccounts(user.id)
     expect(accounts).toHaveLength(2)
-    expect(accounts).toEqual(expect.arrayContaining([
-      expect.objectContaining({ provider: 'github', providerAccountId: 'gh1' }),
-      expect.objectContaining({ provider: 'google', providerAccountId: 'gg1' }),
-    ]))
+    expect(accounts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ provider: 'github', providerAccountId: 'gh1' }),
+        expect.objectContaining({ provider: 'google', providerAccountId: 'gg1' }),
+      ]),
+    )
   })
 
   it('getAccounts: should return an empty array for a user with no accounts', async () => {
@@ -246,17 +344,19 @@ describe('sqlite drizzle adapter with better-sqlite3', () => {
 
   it('getUserAndAccounts: should return user and their accounts', async () => {
     const user = await adapter.createUser({ email: 'userandaccounts@example.com' })
-    await adapter.linkAccount({ userId: user.id, provider: 'github', providerAccountId: 'gh1' })
-    await adapter.linkAccount({ userId: user.id, provider: 'google', providerAccountId: 'gg1' })
+    await linkAccount(adapter, { userId: user.id, provider: 'github', providerAccountId: 'gh1' })
+    await linkAccount(adapter, { userId: user.id, provider: 'google', providerAccountId: 'gg1' })
 
     const result = await adapter.getUserAndAccounts(user.id)
     expect(result).not.toBeNull()
-    expect(result!.user).toEqual(user)
+    expect(result!.user).toMatchObject({ id: user.id, email: user.email })
     expect(result!.accounts).toHaveLength(2)
-    expect(result!.accounts).toEqual(expect.arrayContaining([
-      expect.objectContaining({ provider: 'github', providerAccountId: 'gh1' }),
-      expect.objectContaining({ provider: 'google', providerAccountId: 'gg1' }),
-    ]))
+    expect(result!.accounts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ provider: 'github', providerAccountId: 'gh1' }),
+        expect.objectContaining({ provider: 'google', providerAccountId: 'gg1' }),
+      ]),
+    )
   })
 
   it('getUserAndAccounts: should return user and empty array for user with no accounts', async () => {
@@ -274,7 +374,7 @@ describe('sqlite drizzle adapter with better-sqlite3', () => {
 
   it('unlinkAccount: should unlink an account from a user', async () => {
     const user = await adapter.createUser({ email: 'unlink@example.com' })
-    await adapter.linkAccount({
+    await linkAccount(adapter, {
       userId: user.id,
       provider: 'github',
       providerAccountId: 'gh1',
@@ -282,10 +382,18 @@ describe('sqlite drizzle adapter with better-sqlite3', () => {
     let accounts = await adapter.getAccounts(user.id)
     expect(accounts).toHaveLength(1)
 
-    await adapter.unlinkAccount('github', 'gh1')
+    await linkAccount(adapter, { userId: user.id, provider: 'google', providerAccountId: 'gg1' })
+    expect(
+      await adapter.unlinkAccount({
+        userId: user.id,
+        provider: 'github',
+        providerAccountId: 'gh1',
+        loginProviders: ['github', 'google'],
+      }),
+    ).toBe('unlinked')
 
     accounts = await adapter.getAccounts(user.id)
-    expect(accounts).toHaveLength(0)
+    expect(accounts.map((account) => account.provider)).toEqual(['google'])
 
     const userByAccount = await adapter.getUserByAccount('github', 'gh1')
     expect(userByAccount).toBeNull()
@@ -293,10 +401,15 @@ describe('sqlite drizzle adapter with better-sqlite3', () => {
 
   it('unlinkAccount: should not affect other accounts for the same user', async () => {
     const user = await adapter.createUser({ email: 'unlink-multi@example.com' })
-    await adapter.linkAccount({ userId: user.id, provider: 'github', providerAccountId: 'gh1' })
-    await adapter.linkAccount({ userId: user.id, provider: 'google', providerAccountId: 'gg1' })
+    await linkAccount(adapter, { userId: user.id, provider: 'github', providerAccountId: 'gh1' })
+    await linkAccount(adapter, { userId: user.id, provider: 'google', providerAccountId: 'gg1' })
 
-    await adapter.unlinkAccount('github', 'gh1')
+    await adapter.unlinkAccount({
+      userId: user.id,
+      provider: 'github',
+      providerAccountId: 'gh1',
+      loginProviders: ['github', 'google'],
+    })
 
     const accounts = await adapter.getAccounts(user.id)
     expect(accounts).toHaveLength(1)
@@ -305,11 +418,13 @@ describe('sqlite drizzle adapter with better-sqlite3', () => {
     const userByGhAccount = await adapter.getUserByAccount('github', 'gh1')
     expect(userByGhAccount).toBeNull()
     const userByGgAccount = await adapter.getUserByAccount('google', 'gg1')
-    expect(userByGgAccount).toEqual(user)
+    expect(userByGgAccount).toMatchObject({ id: user.id, email: user.email })
   })
 
   it('unlinkAccount: unlinking a non-existent account should not throw', async () => {
-    await expect(adapter.unlinkAccount('noop', 'noop')).resolves.toBeUndefined()
+    await expect(
+      adapter.unlinkAccount({ userId: 'missing', provider: 'noop', providerAccountId: 'noop', loginProviders: [] }),
+    ).resolves.toBe('not_found')
   })
 })
 
@@ -317,45 +432,26 @@ describe('sqlite drizzle adapter with libsql', () => {
   let db: ReturnType<typeof drizzleLibsql>
   let adapter: Adapter
   let client: ReturnType<typeof createClient>
-  verificationTests(() => adapter.verification!)
+  verificationTests(() => adapter.verification)
+  sqliteSchemaTests(
+    () => adapter,
+    () => db,
+  )
+  sessionRevocationTests(() => adapter)
+  unlinkTests(
+    () => adapter,
+    () => DrizzleAdapter(db, tables),
+  )
 
   beforeEach(async () => {
     client = createClient({ url: ':memory:' })
     db = drizzleLibsql({ client })
-    await db.run(sql`
-      CREATE TABLE "auth_users" (
-        "id" text PRIMARY KEY NOT NULL,
-        "name" text,
-        "email" text,
-        "image" text,
-        "email_verified" integer,
-        "created_at" integer NOT NULL,
-        "updated_at" integer NOT NULL
-      );
-    `)
-    await db.run(sql`
-      CREATE TABLE "auth_accounts" (
-        "user_id" text NOT NULL,
-        "provider" text NOT NULL,
-        "provider_account_id" text NOT NULL,
-        "type" text,
-        "refresh_token" text,
-        "access_token" text,
-        "expires_at" integer,
-        "token_type" text,
-        "scope" text,
-        "id_token" text,
-        FOREIGN KEY ("user_id") REFERENCES "auth_users"("id") ON DELETE cascade
-      );
-    `)
-
-    await db.run(sql`CREATE TABLE verification (id text PRIMARY KEY, value text NOT NULL, expires_at integer NOT NULL, version integer NOT NULL)`)
-    adapter = DrizzleAdapter(db, usersTable, accountsTable, verificationTable)
+    await client.execute('PRAGMA foreign_keys = ON')
+    await client.executeMultiple(ddl.join('\n'))
+    adapter = DrizzleAdapter(db, tables)
   })
 
-  afterEach(async () => {
-    await db.run(sql`DROP TABLE IF EXISTS "auth_accounts"`)
-    await db.run(sql`DROP TABLE IF EXISTS "auth_users"`)
+  afterEach(() => {
     client.close()
   })
 
@@ -373,7 +469,7 @@ describe('sqlite drizzle adapter with libsql', () => {
 
   it('getAccounts: should return accounts for a user with libsql', async () => {
     const user = await adapter.createUser({ email: 'libsql-accounts@example.com' })
-    await adapter.linkAccount({ userId: user.id, provider: 'github', providerAccountId: 'gh1' })
+    await linkAccount(adapter, { userId: user.id, provider: 'github', providerAccountId: 'gh1' })
     const accounts = await adapter.getAccounts(user.id)
     expect(accounts).toHaveLength(1)
     expect(accounts[0]?.provider).toBe('github')
@@ -381,7 +477,7 @@ describe('sqlite drizzle adapter with libsql', () => {
 
   it('getUserAndAccounts: should return user and accounts with libsql', async () => {
     const user = await adapter.createUser({ email: 'libsql-userandaccounts@example.com' })
-    await adapter.linkAccount({ userId: user.id, provider: 'github', providerAccountId: 'gh1' })
+    await linkAccount(adapter, { userId: user.id, provider: 'github', providerAccountId: 'gh1' })
     const result = await adapter.getUserAndAccounts(user.id)
     expect(result).not.toBeNull()
     expect(result!.user).toEqual(user)
@@ -391,9 +487,9 @@ describe('sqlite drizzle adapter with libsql', () => {
 
   it('updateAccount: should update token fields for an account with libsql', async () => {
     const user = await adapter.createUser({ email: 'libsql-tokens@example.com' })
-    await adapter.linkAccount({ userId: user.id, provider: 'github', providerAccountId: 'gh1' })
+    await linkAccount(adapter, { userId: user.id, provider: 'github', providerAccountId: 'gh1' })
 
-    await adapter.updateAccount!({
+    await updateAccount(adapter, {
       userId: user.id,
       provider: 'github',
       providerAccountId: 'gh1',
@@ -406,7 +502,7 @@ describe('sqlite drizzle adapter with libsql', () => {
     })
 
     const accounts = await adapter.getAccounts(user.id)
-    const acc = accounts.find(a => a.provider === 'github' && a.providerAccountId === 'gh1')!
+    const acc = accounts.find((a) => a.provider === 'github' && a.providerAccountId === 'gh1')!
     expect(acc.accessToken).toBe('libsql-access')
     expect(acc.refreshToken).toBe('libsql-refresh')
     expect(acc.expiresAt).toBe(654321)
@@ -417,21 +513,29 @@ describe('sqlite drizzle adapter with libsql', () => {
 
   it('unlinkAccount: should unlink an account with libsql', async () => {
     const user = await adapter.createUser({ email: 'libsql-unlink@example.com' })
-    await adapter.linkAccount({ userId: user.id, provider: 'github', providerAccountId: 'gh1' })
+    await linkAccount(adapter, { userId: user.id, provider: 'github', providerAccountId: 'gh1' })
 
     let accounts = await adapter.getAccounts(user.id)
     expect(accounts).toHaveLength(1)
 
-    await adapter.unlinkAccount('github', 'gh1')
+    await linkAccount(adapter, { userId: user.id, provider: 'google', providerAccountId: 'gg1' })
+    await adapter.unlinkAccount({
+      userId: user.id,
+      provider: 'github',
+      providerAccountId: 'gh1',
+      loginProviders: ['github', 'google'],
+    })
 
     accounts = await adapter.getAccounts(user.id)
-    expect(accounts).toHaveLength(0)
+    expect(accounts.map((account) => account.provider)).toEqual(['google'])
   })
 
   it('updateUser: should reject a missing user', async () => {
-    await expect(adapter.updateUser({
-      id: 'missing-user',
-      name: 'Missing',
-    })).rejects.toThrow('User not found')
+    await expect(
+      adapter.updateUser({
+        id: 'missing-user',
+        name: 'Missing',
+      }),
+    ).rejects.toThrow('User not found')
   })
 })

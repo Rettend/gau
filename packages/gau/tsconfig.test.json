@@ -2,6 +2,7 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "rootDir": ".",
+    "jsxImportSource": "@solidjs/web",
     "types": ["vite-plus/test/globals", "node"],
     "noUncheckedIndexedAccess": false,
     "declaration": false,

@@ -27,10 +27,13 @@ describe('OIDC client', () => {
     ['issuer', { iss: `${issuer}/` }],
     ['audience', { aud: 'another-client' }],
     ['expiration', { exp: Math.floor(Date.now() / 1000) - 60 }],
-    ['future issued-at', { iat: Math.floor(Date.now() / 1000) + 60 }],
+    ['issued-at beyond the allowed clock skew', { iat: Math.floor(Date.now() / 1000) + 120 }],
     ['missing issued-at', { iat: undefined }],
     ['missing expiration', { exp: undefined }],
     ['empty subject', { sub: '' }],
+    ['blank subject', { sub: '  ' }],
+    ['null placeholder', { sub: ' Null ' }],
+    ['undefined placeholder', { sub: 'undefined' }],
     ['missing subject', { sub: undefined }],
     ['nonce', { nonce: 'wrong' }],
     ['missing nonce', { nonce: undefined }],
@@ -38,6 +41,11 @@ describe('OIDC client', () => {
     ['multiple audiences without authorized party', { aud: [clientId, 'another'] }],
   ])('rejects invalid %s', async (_name, claims) => {
     await expect(client().verifyIdToken(await fixture.signIdentity(claims), 'nonce')).rejects.toThrow()
+  })
+
+  it('accepts an ID token issued within the allowed clock skew', async () => {
+    const token = await fixture.signIdentity({ iat: Math.floor(Date.now() / 1000) + 30 })
+    await expect(client().verifyIdToken(token, 'nonce')).resolves.toMatchObject({ sub: 'subject' })
   })
 
   it('rejects an invalid signature', async () => {
@@ -105,7 +113,7 @@ describe('OIDC client', () => {
       code_verifier: 'verifier',
       redirect_uri: redirectUri,
     })
-    expect(request.redirect).toBe('error')
+    expect(request.redirect).toBe('manual')
   })
 
   it('uses form-encoded HTTP Basic credentials only in the header', async () => {

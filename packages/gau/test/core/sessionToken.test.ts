@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vite-plus/test'
-import { getSessionTokenFromRequest, SESSION_COOKIE_NAME } from '../../src/core'
+import { getSessionTokenFromRequest } from '../../src'
+import { SESSION_COOKIE_NAME } from '../../src/core/cookies'
 
 describe('getSessionTokenFromRequest', () => {
   it('returns empty when no token is present', () => {

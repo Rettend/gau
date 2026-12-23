@@ -3,57 +3,56 @@ title: Facebook
 description: How to set up Facebook as an OAuth provider with gau.
 ---
 
-import Aside from 'starlight-plugin-icons/components/Aside.astro'
+## Create an app
 
-### Resources
+Create an app in [Meta for Developers](https://developers.facebook.com/apps) and add the "Facebook Login" product. Enable the `email` and `public_profile` permissions; without `email`, Facebook doesn't return the user's email address.
 
-- [Arctic Facebook Provider](https://arcticjs.dev/providers/facebook)
-- [Meta for Developers - Apps](https://developers.facebook.com/apps)
+## Callback URL
 
-### Environment variables
+Add the callback URL under "Facebook Login" → "Settings" → "Valid OAuth Redirect URIs". Facebook allows localhost URLs without adding them.
+
+```txt
+https://example.com/api/auth/callback/facebook
+```
+
+Replace `https://example.com` with your app's public origin (your `baseURL`, or the request's origin when `baseURL` isn't set). `/api/auth` is the default `basePath`; if you changed it, use your own path.
+
+## Configure
 
 ```txt title=".env"
 FACEBOOK_CLIENT_ID=
 FACEBOOK_CLIENT_SECRET=
 ```
 
-### Callback URL
-
-Add the callback URL in your Facebook App under "Facebook Login" → "Settings" → "Valid OAuth Redirect URIs". Localhost URLs are automatically allowed.
-
-```
-/api/auth/callback/facebook
-```
-
-### Config
-
-The `email` and `public_profile` scopes are requested by default.
-
-<Aside type="note">
-  Make sure to enabled the `email` and `public_profile` permissions for your Facebook App!
-</Aside>
-
 ```ts title="auth.ts"
 import process from 'node:process'
-import { createAuth } from '@rttnd/gau/core'
+import { createAuth } from '@rttnd/gau'
+import { MemoryAdapter } from '@rttnd/gau/adapters/memory'
 import { Facebook } from '@rttnd/gau/oauth'
 
 export const auth = createAuth({
+  adapter: MemoryAdapter(), // Use a persistent adapter in production.
+  jwt: { secret: process.env.AUTH_SECRET! },
   providers: [
     Facebook({
-      clientId: process.env.FACEBOOK_CLIENT_ID,
-      clientSecret: process.env.FACEBOOK_CLIENT_SECRET,
+      clientId: process.env.FACEBOOK_CLIENT_ID!,
+      clientSecret: process.env.FACEBOOK_CLIENT_SECRET!,
     }),
   ],
 })
 ```
 
-### Provider params
+## Options
 
-#### params
+- `clientId` and `clientSecret` (required): the credentials from the app you created.
+- `id`: the provider ID, used in routes, clients and stored accounts. The default is `'facebook'`. To use Facebook with two sets of options, add it twice with different IDs; see [One provider with several configurations](/guides/configuration/#one-provider-with-several-configurations).
+- `scopes`: the scopes to request. The default is `['email', 'public_profile']`. Setting `scopes` replaces the default list, so include every scope you need.
+- `redirectUri`: the full callback URL to send to Facebook. By default gau builds it from `baseURL` (or the request's origin) and `basePath`, as shown above. Set it only when the provider must use a different URL.
+- `params`: extra query parameters added to the authorization URL.
+- `linkOnly`: set to `true` to allow Facebook only for [linking](/guides/account-linking/) to a signed-in user, not for sign-in.
 
-> Type: `Record<string, string>`
->
-> Default: —
+## Email and tokens
 
-Extra query params appended to the authorization URL.
+gau never treats a Facebook email as verified, so Facebook sign-ins don't [link to existing users by email](/guides/account-linking/). A user who already has an account signs in to it and links Facebook there.
+
+The Facebook provider can't refresh access tokens. `auth.getAccessToken(userId, 'facebook')` returns the stored token until it expires, then `null`.

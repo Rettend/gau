@@ -1,4 +1,4 @@
-import type { VerificationStore } from '../../src/core'
+import type { VerificationStore } from '../../src'
 import { expect, it } from 'vite-plus/test'
 
 export function verificationTests(getStore: () => VerificationStore) {

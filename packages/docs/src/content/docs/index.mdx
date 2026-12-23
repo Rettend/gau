@@ -1,32 +1,55 @@
 ---
 title: gau
-description: Good OAuth library
-template: splash
-hero:
-  tagline: Good OAuth library
-  actions:
-    - text: Get Started
-      link: guides/getting-started/
-      icon: right-arrow
-    - text: View on GitHub
-      link: https://github.com/Rettend/gau
-      icon: external
-      variant: minimal
+description: Sign-in, sessions and account linking for web and native apps.
+sidebar: false
+tableOfContents: false
 ---
-import { CardGrid } from '@astrojs/starlight/components'
-import Card from 'starlight-plugin-icons/components/Card.astro'
 
-<CardGrid stagger>
-  <Card title="Flexible" icon="i-ph:puzzle-piece-duotone" bordered>
-    Small and self-hostable, works with backend-only, full-stack, and native apps, and on different hosts.
+import { Card, CardGrid, Tabs, TabItem } from '@/components'
+
+[Get Started](/guides/getting-started/) · [View on GitHub](https://github.com/Rettend/gau)
+
+## Install
+
+<Tabs syncKey="pkg">
+  <TabItem label="npm">
+    ```sh
+    npm i @rttnd/gau
+    ```
+  </TabItem>
+  <TabItem label="pnpm">
+    ```sh
+    pnpm add @rttnd/gau
+    ```
+  </TabItem>
+  <TabItem label="yarn">
+    ```sh
+    yarn add @rttnd/gau
+    ```
+  </TabItem>
+  <TabItem label="bun">
+    ```sh
+    bun add @rttnd/gau
+    ```
+  </TabItem>
+  <TabItem label="ni">
+    ```sh
+    ni @rttnd/gau
+    ```
+  </TabItem>
+</Tabs>
+
+<CardGrid>
+  <Card title="Sign-in methods" icon="ph:puzzle-piece-duotone">
+    GitHub, Google, Microsoft, Discord, Facebook, Steam, ChatGPT, any OIDC or OAuth 2.0 provider, and email links or codes. Users can link several providers to one account.
   </Card>
-  <Card title="Framework Agnostic" icon="i-ph:toolbox-duotone" bordered>
-    Core is framework-free and uses Web Crypto, with helpers for frameworks and runtimes.
+  <Card title="Frameworks" icon="ph:toolbox-duotone">
+    Integrations for SvelteKit, Solid, Marko, Astro, Bun.serve and Elysia. The core handler works with any server that uses the Fetch API.
   </Card>
-  <Card title="Runtime Agnostic" icon="i-ph:computer-tower-duotone" bordered>
-    Runs on Bun, Node, Deno, Cloudflare Workers, and even Tauri.
+  <Card title="Runtimes" icon="ph:computer-tower-duotone">
+    The server uses Web Crypto and the Fetch API, and runs on Bun, Node, Deno and Cloudflare Workers. Clients work in browsers, Tauri apps and Rust.
   </Card>
-  <Card title="Database Agnostic" icon="i-ph:database-duotone" bordered>
-    Can support any database via adapters.
+  <Card title="Databases" icon="ph:database-duotone">
+    A Drizzle adapter for SQLite and PostgreSQL, an in-memory adapter, or your own adapter for any other database.
   </Card>
 </CardGrid>

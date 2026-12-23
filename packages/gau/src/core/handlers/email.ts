@@ -1,15 +1,22 @@
 import type { EmailProvider } from '../../email'
 import type { Auth } from '../createAuth'
-import type { User } from '../index'
+import type { User } from '../types'
 import type { VerificationRecord } from '../verification'
+import { authInternals } from '../authInternals'
 import { renderEmail } from '../../email'
 import { randomCode, randomSecret, sha256 } from '../../email/crypto'
-import { Cookies, parseCookies, SESSION_COOKIE_NAME } from '../cookies'
+import { cookieName, cookiePolicy, Cookies, parseCookies, setSessionCookies } from '../cookies'
 import { ErrorCodes, GauError } from '../errors'
-import { json, redirect } from '../index'
+import { json, redirect } from '../response'
+import { assertCanChangeLogins } from '../plugins'
 import { isEmailProvider } from '../providers'
+import { appURL, publicAuthURL } from '../publicURL'
+import { resolveRedirect, safeRedirect } from '../redirect'
 import { htmlResponse, renderEmailConfirmation } from '../templates'
 import { getSessionTokenFromRequest } from '../utils'
+import { readBodyText } from './body'
+import { applySignIn, normalizeEmail } from './signIn'
+import { observeSignIn } from '../hooks'
 
 interface Challenge {
   email: string
@@ -26,7 +33,6 @@ interface Challenge {
 }
 
 const invalid = () => new GauError(ErrorCodes.EMAIL_VERIFICATION_INVALID)
-const cookieName = (id: string) => `__gau-email-${id}`
 
 function emailProvider(auth: Auth): EmailProvider {
   const provider = auth.providerMap.get('email')
@@ -40,7 +46,7 @@ async function change(
   id: string,
   update: (record: VerificationRecord | null) => VerificationRecord,
 ): Promise<VerificationRecord> {
-  const store = auth.verification!
+  const store = auth.adapter.verification
   for (let retry = 0; retry < 20; retry++) {
     const previous = await store.get(id)
     const next = update(previous)
@@ -49,8 +55,7 @@ async function change(
   throw new GauError(ErrorCodes.EMAIL_RATE_LIMITED)
 }
 
-async function limit(auth: Auth, key: string, maximum: number, window: number): Promise<void> {
-  const id = `limit:${await auth.hashVerification(key)}`
+async function limit(auth: Auth, id: string, maximum: number, window: number): Promise<void> {
   await change(auth, id, (record) => {
     const now = Date.now()
     const active = record && record.expiresAt > now
@@ -65,16 +70,33 @@ async function limit(auth: Auth, key: string, maximum: number, window: number): 
   })
 }
 
+/** One IPv6 connection usually has a whole /64, so its addresses count as one. */
+function addressGroup(address: string): string {
+  const host = address.includes(':') && URL.parse(`http://[${address.split('%', 1)[0]}]`)?.hostname.slice(1, -1)
+  if (!host) return address
+  const mapped = /^::ffff:([\da-f]+):([\da-f]+)$/.exec(host)
+  if (mapped)
+    return mapped
+      .slice(1)
+      .flatMap((part) => [parseInt(part, 16) >> 8, parseInt(part, 16) & 255])
+      .join('.')
+  const [head = '', tail = ''] = host.split('::')
+  const left = head.split(':').filter(Boolean)
+  const right = tail.split(':').filter(Boolean)
+  const groups = [...left, ...Array<string>(8 - left.length - right.length).fill('0'), ...right]
+  return `${groups.slice(0, 4).join(':')}::/64`
+}
+
 async function sessionUser(request: Request, auth: Auth): Promise<User> {
-  const token = getSessionTokenFromRequest(request).token
+  const token = getSessionTokenFromRequest(request, auth).token
   const session = token ? await auth.validateSession(token) : null
-  if (!session?.user) throw new GauError(ErrorCodes.UNAUTHORIZED)
+  if (!session) throw new GauError(ErrorCodes.UNAUTHORIZED)
+  assertCanChangeLogins(auth.plugins, session)
   return session.user
 }
 
 async function readBody(request: Request): Promise<Record<string, unknown>> {
-  const text = await request.text()
-  if (text.length > 4096) throw new GauError(ErrorCodes.INVALID_REQUEST)
+  const text = await readBodyText(request)
   try {
     const value = request.headers.get('content-type')?.includes('application/x-www-form-urlencoded')
       ? Object.fromEntries(new URLSearchParams(text))
@@ -86,19 +108,11 @@ async function readBody(request: Request): Promise<Record<string, unknown>> {
   }
 }
 
-function validateRedirect(value: unknown, request: Request): string {
+function validateRedirect(value: unknown, request: Request, auth: Auth): string {
   if (value === undefined) return '/'
-  if (typeof value !== 'string') throw new GauError(ErrorCodes.INVALID_REDIRECT_URL)
-  const base = new URL(request.url)
-  let url: URL
-  try {
-    url = new URL(value, base.origin)
-  } catch {
-    throw new GauError(ErrorCodes.INVALID_REDIRECT_URL)
-  }
-  if (url.origin !== base.origin || !['http:', 'https:'].includes(url.protocol) || url.username || url.password)
-    throw new GauError(ErrorCodes.INVALID_REDIRECT_URL)
-  return url.pathname + url.search + url.hash
+  const destination = resolveRedirect(value, appURL(auth, request.url), auth)
+  if (destination === null) throw new GauError(ErrorCodes.INVALID_REDIRECT_URL)
+  return destination
 }
 
 async function start(
@@ -108,29 +122,40 @@ async function start(
   body: Record<string, unknown>,
   purpose: Challenge['purpose'],
 ): Promise<Response> {
+  if (!auth.baseURL && !auth.development)
+    throw new GauError(ErrorCodes.INTERNAL_ERROR, 'Email authentication needs a configured baseURL.')
   if (
     typeof body.email !== 'string' ||
     body.email.length > 254 ||
-    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.email.trim())
+    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.email.trim()) ||
+    // Display-name and quoted forms could be delivered to a different address than the one stored.
+    /[<>"(),;:[\]\\]/.test(body.email)
   )
     throw new GauError(ErrorCodes.INVALID_REQUEST, 'Enter a valid email address.')
   if (typeof body.clientChallenge !== 'string' || !/^[a-f0-9]{64}$/.test(body.clientChallenge))
     throw new GauError(ErrorCodes.INVALID_REQUEST)
-  const email = body.email.trim().toLowerCase()
+  const email = normalizeEmail(body.email)!
   const user = purpose === 'link' ? await sessionUser(request, auth) : undefined
   if (!user && provider.linkOnly) throw new GauError(ErrorCodes.LINK_ONLY_PROVIDER)
-  const redirectTo = validateRedirect(body.redirectTo, request)
-  const tokenSession = auth.sessionStrategy === 'token' || (auth.sessionStrategy === 'auto' && body.session === 'token')
+  const redirectTo = validateRedirect(body.redirectTo, request, auth)
+  const tokenSession = auth.session.strategy === 'token' || (auth.session.strategy === 'auto' && body.session === 'token')
   if (tokenSession && provider.config.mode === 'link')
     throw new GauError(ErrorCodes.INVALID_REQUEST, 'Token sessions require email codes. Use code or both mode.')
 
-  await auth.verification!.deleteExpired(Date.now())
+  const { hashVerification } = authInternals(auth)
   const limits = provider.config.rateLimit
+  const limitId = async (key: string) => `limit:${await hashVerification(key)}`
+  const totalId = await limitId('total')
+  // Avoid creating per-address rows once exhausted, but only charge sends that pass the local limits.
+  const total = limits?.total ? await auth.adapter.verification.get(totalId) : null
+  if (total && total.expiresAt > Date.now() && Number(total.value) >= limits!.total!)
+    throw new GauError(ErrorCodes.EMAIL_RATE_LIMITED)
+  await auth.adapter.verification.deleteExpired(Date.now())
   const address = await limits?.getClientAddress?.(request)
-  await limit(auth, 'total', limits?.total ?? 100, 3600000)
-  if (address) await limit(auth, `ip:${address}`, limits?.perIp ?? 20, 3600000)
-  await limit(auth, `cooldown:${email}`, 1, (limits?.resendAfter ?? 60) * 1000)
-  await limit(auth, `address:${email}`, limits?.perAddress ?? 5, 3600000)
+  if (address) await limit(auth, await limitId(`ip:${addressGroup(address)}`), limits?.perIp ?? 20, 3600000)
+  await limit(auth, await limitId(`cooldown:${email}`), 1, (limits?.resendAfter ?? 60) * 1000)
+  await limit(auth, await limitId(`address:${email}`), limits?.perAddress ?? 5, 3600000)
+  if (limits?.total) await limit(auth, totalId, limits.total, 3600000)
 
   const id = randomSecret()
   const browserSecret = randomSecret()
@@ -143,16 +168,16 @@ async function start(
     userId: user?.id,
     redirectTo,
     tokenSession,
-    codeHash: code && (await auth.hashVerification(`${id}:code:${code}`)),
-    linkHash: linkToken && (await auth.hashVerification(`${id}:link:${linkToken}`)),
+    codeHash: code && (await hashVerification(`${id}:code:${code}`)),
+    linkHash: linkToken && (await hashVerification(`${id}:link:${linkToken}`)),
     clientChallenge: body.clientChallenge,
-    browserHash: await auth.hashVerification(browserSecret),
+    browserHash: await hashVerification(browserSecret),
     attempts: 0,
     used: false,
   }
   const record = { id, value: JSON.stringify(challenge), expiresAt, version: 0 }
-  if (!(await auth.verification!.set(record, null))) throw new GauError(ErrorCodes.INTERNAL_ERROR)
-  const url = new URL(`${auth.basePath}/callback/email`, request.url)
+  if (!(await auth.adapter.verification.set(record, null))) throw new GauError(ErrorCodes.INTERNAL_ERROR)
+  const url = publicAuthURL(auth, 'callback/email', request.url)
   url.searchParams.set('challengeId', id)
   if (linkToken) url.searchParams.set('token', linkToken)
   try {
@@ -172,14 +197,11 @@ async function start(
     }))
     throw new GauError(ErrorCodes.EMAIL_SEND_FAILED)
   }
-  const cookies = new Cookies(parseCookies(request.headers.get('cookie')), auth.cookieOptions)
+  const cookies = new Cookies(parseCookies(request.headers.get('cookie')), cookiePolicy(auth))
   if (linkToken)
-    cookies.set(cookieName(id), browserSecret, {
-      httpOnly: true,
-      sameSite: 'lax',
-      secure: !auth.development,
+    cookies.set(cookieName(auth, `email-${id}`), browserSecret, {
+      ...cookiePolicy(auth, 'flow'),
       maxAge: provider.config.expiresIn,
-      path: auth.basePath,
     })
   return json(
     { status: 'verification-required', challengeId: id, expiresAt, retryAfter: limits?.resendAfter ?? 60 },
@@ -187,57 +209,9 @@ async function start(
   )
 }
 
-async function resolveUser(auth: Auth, challenge: Challenge, request: Request): Promise<User> {
-  const accountUser = await auth.getUserByAccount('email', challenge.email)
-  let user: User | null = null
-  if (challenge.purpose === 'link') {
-    user = await sessionUser(request, auth)
-    if (user.id !== challenge.userId) throw new GauError(ErrorCodes.UNAUTHORIZED)
-    if (accountUser && accountUser.id !== user.id) throw new GauError(ErrorCodes.ACCOUNT_ALREADY_LINKED)
-    const emailOwner = await auth.getUserByEmail(challenge.email)
-    if (emailOwner && emailOwner.id !== user.id) throw new GauError(ErrorCodes.EMAIL_ALREADY_EXISTS)
-    if (!auth.allowDifferentEmails && user.email && user.email !== challenge.email)
-      throw new GauError(ErrorCodes.EMAIL_MISMATCH)
-    const existing = (await auth.getAccounts(user.id)).find((a) => a.provider === 'email')
-    if (existing && existing.providerAccountId !== challenge.email)
-      throw new GauError(ErrorCodes.ACCOUNT_ALREADY_LINKED, 'Unlink the current email before linking another.')
-  } else {
-    user = accountUser
-    if (!user) {
-      user = await auth.getUserByEmail(challenge.email)
-      if (user && auth.autoLink === false) throw new GauError(ErrorCodes.EMAIL_ALREADY_EXISTS)
-    }
-  }
-  if (!user) {
-    const role =
-      auth.roles.resolveOnCreate?.({
-        providerId: 'email',
-        profile: { email: challenge.email, emailVerified: true },
-        request,
-      }) ?? auth.roles.defaultRole
-    try {
-      user = await auth.createUser({ email: challenge.email, emailVerified: true, role })
-    } catch {
-      user = await auth.getUserByEmail(challenge.email)
-      if (!user || auth.autoLink === false) throw new GauError(ErrorCodes.USER_CREATE_FAILED)
-    }
-  }
-  if (!accountUser) {
-    try {
-      await auth.linkAccount({ userId: user.id, provider: 'email', providerAccountId: challenge.email, type: 'email' })
-    } catch {
-      const linked = await auth.getUserByAccount('email', challenge.email)
-      if (linked?.id !== user.id) throw new GauError(ErrorCodes.ACCOUNT_LINK_FAILED)
-    }
-  }
-  if (!user.email || (user.email === challenge.email && !user.emailVerified))
-    user = await auth.updateUser({ id: user.id, email: challenge.email, emailVerified: true })
-  return user
-}
-
 async function readChallenge(auth: Auth, id: unknown): Promise<{ record: VerificationRecord; challenge: Challenge }> {
   if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) throw invalid()
-  const record = await auth.verification!.get(id)
+  const record = await auth.adapter.verification.get(id)
   if (!record || record.expiresAt <= Date.now()) throw invalid()
   const challenge = JSON.parse(record.value) as Challenge
   if (challenge.used) throw invalid()
@@ -257,22 +231,24 @@ export async function handleEmail(
     if ('challengeId' in body || 'code' in body) throw new GauError(ErrorCodes.INVALID_REQUEST)
     return start(request, auth, provider, body, purpose)
   }
+  const { hashVerification, kit } = authInternals(auth)
   const { record, challenge } = await readChallenge(auth, body.challengeId)
   if (challenge.attempts >= provider.config.maxAttempts || (!magicLink && challenge.purpose !== purpose))
     throw invalid()
-  if (challenge.purpose === 'link' && (await sessionUser(request, auth)).id !== challenge.userId)
+  const currentUser = challenge.purpose === 'link' ? await sessionUser(request, auth) : null
+  if (currentUser && currentUser.id !== challenge.userId)
     throw new GauError(ErrorCodes.UNAUTHORIZED)
   if (challenge.purpose === 'signin' && provider.linkOnly) throw new GauError(ErrorCodes.LINK_ONLY_PROVIDER)
-  const cookies = new Cookies(parseCookies(request.headers.get('cookie')), auth.cookieOptions)
+  const cookies = new Cookies(parseCookies(request.headers.get('cookie')), cookiePolicy(auth))
   let matches: boolean
   if (magicLink) {
-    const browserSecret = cookies.get(cookieName(record.id))
-    if (!browserSecret || (await auth.hashVerification(browserSecret)) !== challenge.browserHash)
+    const browserSecret = cookies.get(cookieName(auth, `email-${record.id}`))
+    if (!browserSecret || (await hashVerification(browserSecret)) !== challenge.browserHash)
       throw new GauError(ErrorCodes.EMAIL_BROWSER_MISMATCH)
     matches =
       typeof body.token === 'string' &&
       !!challenge.linkHash &&
-      (await auth.hashVerification(`${record.id}:link:${body.token}`)) === challenge.linkHash
+      (await hashVerification(`${record.id}:link:${body.token}`)) === challenge.linkHash
   } else {
     if (
       typeof body.verifier !== 'string' ||
@@ -284,21 +260,21 @@ export async function handleEmail(
       typeof body.code === 'string' &&
       /^\d{6}$/.test(body.code) &&
       !!challenge.codeHash &&
-      (await auth.hashVerification(`${record.id}:code:${body.code}`)) === challenge.codeHash
+      (await hashVerification(`${record.id}:code:${body.code}`)) === challenge.codeHash
   }
   if (request.method === 'GET') {
-    if (!matches) throw invalid()
+    if (!matches || record.expiresAt <= Date.now()) throw invalid()
     return htmlResponse(
       renderEmailConfirmation({
         email: challenge.email,
         linking: challenge.purpose === 'link',
-        action: `${auth.basePath}/callback/email`,
+        action: publicAuthURL(auth, 'callback/email', request.url).pathname,
         challengeId: record.id,
         token: String(body.token),
       }),
     )
   }
-  await change(auth, record.id, (current) => {
+  const redeemed = await change(auth, record.id, (current) => {
     if (!current || current.expiresAt <= Date.now()) throw invalid()
     const latest = JSON.parse(current.value) as Challenge
     if (latest.used || latest.attempts >= provider.config.maxAttempts) throw invalid()
@@ -308,20 +284,27 @@ export async function handleEmail(
       value: JSON.stringify({ ...latest, attempts: latest.attempts + 1, used: matches }),
     }
   })
-  if (!matches) throw invalid()
-  const user = await resolveUser(auth, challenge, request)
-  const response = magicLink ? redirect(challenge.redirectTo, 303) : json({ status: 'authenticated' })
-  if (challenge.purpose === 'signin') {
-    const session = await auth.issueSession(user.id)
-    if (challenge.tokenSession) return json({ status: 'authenticated', token: session.token })
-    cookies.set(SESSION_COOKIE_NAME, session.token, {
-      maxAge: session.maxAge,
-      secure: auth.development ? false : auth.cookieOptions.secure,
+  if (!matches || redeemed.expiresAt <= Date.now()) throw invalid()
+  const { email } = challenge
+  const result = await applySignIn(auth, {
+    request, providerId: 'email', providerUser: { id: email, email, emailVerified: true, name: '', avatar: null, raw: {} },
+    method: 'email', sessionUser: currentUser, accountType: 'email',
+  })
+  if (challenge.linkHash) cookies.delete(cookieName(auth, `email-${record.id}`), cookiePolicy(auth, 'flow'))
+  if ('response' in result) return cookies.applyTo(result.response)
+  if (auth.hooks.onSignIn) {
+    await observeSignIn({
+      request, auth, user: result.user, providerId: 'email', method: 'email', isLinking: challenge.purpose === 'link',
+      isNewUser: result.created, cookies,
     })
   }
-  if (challenge.linkHash) {
-    cookies.delete(cookieName(record.id), { path: auth.basePath })
+  const response = magicLink
+    ? redirect(safeRedirect(challenge.redirectTo, appURL(auth, request.url), auth), 303)
+    : json({ status: 'authenticated' })
+  if (challenge.purpose === 'signin') {
+    const session = await kit.mintSession(result.user)
+    if (challenge.tokenSession) return cookies.applyTo(json({ status: 'authenticated', token: session.token }))
+    setSessionCookies(auth, cookies, session)
   }
-  cookies.toHeaders().forEach((value, key) => response.headers.append(key, value))
-  return response
+  return cookies.applyTo(response)
 }

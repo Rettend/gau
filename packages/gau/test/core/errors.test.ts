@@ -8,6 +8,7 @@ import {
   handleError,
   isUserFacingRequest,
 } from '../../src/core/errors'
+import { setup } from '../handler'
 
 describe('gauError', () => {
   describe('constructor', () => {
@@ -72,19 +73,16 @@ describe('gauError', () => {
       const json = error.toJSON()
 
       expect(json).toEqual({
-        error: 'Unauthorized',
-        code: 'UNAUTHORIZED',
+        error: { message: 'Unauthorized', code: 'UNAUTHORIZED' },
       })
     })
 
-    it('should include redirectUrl if set', () => {
-      const error = new GauError(ErrorCodes.CSRF_INVALID, { redirectUrl: '/login' })
+    it('omits the redirect, cause, and stack', () => {
+      const error = new GauError(ErrorCodes.CSRF_INVALID, { redirectUrl: '/login', cause: new Error('private') })
       const json = error.toJSON()
 
       expect(json).toEqual({
-        error: 'Invalid CSRF token',
-        code: 'CSRF_INVALID',
-        redirectUrl: '/login',
+        error: { message: 'Invalid CSRF token', code: 'CSRF_INVALID' },
       })
     })
   })
@@ -129,6 +127,34 @@ describe('createErrorRedirectUrl', () => {
 
     expect(url).toContain('redirect=%2Fdashboard')
   })
+
+  it('allows an explicitly trusted absolute error page and preserves its fragment', () => {
+    const error = new GauError(ErrorCodes.UNAUTHORIZED, { redirectUrl: '/dashboard' })
+    const url = new URL(createErrorRedirectUrl('https://trusted.example/error#detail', error, 'https://app.example', {
+      trustedOrigins: ['https://trusted.example'],
+    }))
+    expect(url.origin).toBe('https://trusted.example')
+    expect(url.hash).toBe('#detail')
+    expect(url.searchParams.get('redirect')).toBe('/dashboard')
+  })
+
+  it.each(['https://app.example//evil.example', '/.//evil.example', '//evil.example', 'javascript:alert(1)'])(
+    'falls back to root for an unsafe error page destination: %s',
+    (destination) => {
+      const error = new GauError(ErrorCodes.UNAUTHORIZED)
+      expect(createErrorRedirectUrl(destination, error, 'https://app.example')).toBe('/')
+    },
+  )
+
+  it('validates the error return target and strips preconfigured redirect parameters', () => {
+    const base = '/auth/error?redirect=javascript%3Aalert%281%29&other=keep'
+    const unsafe = new GauError(ErrorCodes.CSRF_INVALID, { redirectUrl: '//evil.example' })
+    const missing = new GauError(ErrorCodes.CSRF_INVALID)
+    const getParams = (error: GauError) => new URL(createErrorRedirectUrl(base, error), 'https://app.example').searchParams
+    expect(getParams(unsafe).get('redirect')).toBe('/')
+    expect(getParams(missing).has('redirect')).toBe(false)
+    expect(getParams(missing).get('other')).toBe('keep')
+  })
 })
 
 describe('isUserFacingRequest', () => {
@@ -154,37 +180,51 @@ describe('isUserFacingRequest', () => {
     expect(isUserFacingRequest(request, basePath)).toBe(false)
   })
 
-  it('should return false for POST requests', () => {
-    const request = new Request('http://localhost/api/auth/signout', { method: 'POST' })
-    expect(isUserFacingRequest(request, basePath)).toBe(false)
+  it.each([
+    ['text/html,application/xhtml+xml;q=0.9,*/*;q=0.8', undefined, true],
+    ['*/*', undefined, false],
+    ['*/*', 'navigate', true],
+    ['application/json', undefined, false],
+  ])('decides by Accept %s and Sec-Fetch-Mode %s', (accept, mode, expected) => {
+    const headers = new Headers({ Accept: accept })
+    if (mode) headers.set('Sec-Fetch-Mode', mode)
+    const request = { method: 'GET', url: 'http://localhost/api/auth/github', headers } as Request
+    expect(isUserFacingRequest(request, basePath)).toBe(expected)
+  })
+
+  it.each([
+    ['/signout', false],
+    ['/email', false],
+    ['/link/email', false],
+    ['/unlink/github', false],
+    ['/callback/email', true],
+    ['/link/github', true],
+  ])('decides whether POST %s is a form on a page', (path, expected) => {
+    const request = new Request(`http://localhost/api/auth${path}`, { method: 'POST' })
+    expect(isUserFacingRequest(request, basePath)).toBe(expected)
   })
 })
 
 describe('handleError', () => {
-  const basePath = '/api/auth'
-
   it('should return JSON for API requests', async () => {
     const error = new GauError(ErrorCodes.UNAUTHORIZED)
     const request = new Request('http://localhost/api/auth/session', { method: 'GET' })
 
-    const response = await handleError({ error, request }, { basePath })
+    const response = await handleError({ error, request }, setup().auth)
 
     expect(response.status).toBe(401)
     expect(response.headers.get('Content-Type')).toContain('application/json')
 
     const body = await response.json()
-    expect(body.code).toBe('UNAUTHORIZED')
-    expect(body.error).toBe('Unauthorized')
+    expect(body).toEqual({ error: { code: 'UNAUTHORIZED', message: 'Unauthorized' } })
   })
 
   it('should redirect for user-facing requests when errorRedirect is set', async () => {
     const error = new GauError(ErrorCodes.CSRF_INVALID)
     const request = new Request('http://localhost/api/auth/callback/github', { method: 'GET' })
 
-    const response = await handleError(
-      { error, request },
-      { basePath, errorRedirect: '/auth/error' },
-    )
+    const { auth } = setup({ errorRedirect: '/auth/error' })
+    const response = await handleError({ error, request }, auth)
 
     expect(response.status).toBe(302)
     expect(response.headers.get('Location')).toContain('/auth/error?code=CSRF_INVALID')
@@ -194,7 +234,7 @@ describe('handleError', () => {
     const error = new GauError(ErrorCodes.CSRF_INVALID)
     const request = new Request('http://localhost/api/auth/github', { method: 'GET' })
 
-    const response = await handleError({ error, request }, { basePath })
+    const response = await handleError({ error, request }, setup().auth)
 
     expect(response.status).toBe(403)
     expect(response.headers.get('Content-Type')).toContain('text/html')
@@ -204,18 +244,13 @@ describe('handleError', () => {
     expect(body).toContain('CSRF_INVALID')
   })
 
-  it('should use custom onError handler if provided', async () => {
+  it('should use a custom onError response for a browser navigation', async () => {
     const error = new GauError(ErrorCodes.UNAUTHORIZED)
-    const request = new Request('http://localhost/api/auth/session', { method: 'GET' })
+    const request = new Request('http://localhost/api/auth/link/github', { method: 'GET' })
 
     const customResponse = new Response('Custom error', { status: 418 })
-    const response = await handleError(
-      { error, request },
-      {
-        basePath,
-        onError: () => customResponse,
-      },
-    )
+    const { auth } = setup({ hooks: { onError: () => customResponse } })
+    const response = await handleError({ error, request }, auth)
 
     expect(response).toBe(customResponse)
     expect(response.status).toBe(418)
@@ -225,16 +260,29 @@ describe('handleError', () => {
     const error = new GauError(ErrorCodes.UNAUTHORIZED)
     const request = new Request('http://localhost/api/auth/session', { method: 'GET' })
 
-    const response = await handleError(
-      { error, request },
-      {
-        basePath,
-        onError: () => undefined,
-      },
-    )
+    const { auth } = setup({ hooks: { onError: () => undefined } })
+    const response = await handleError({ error, request }, auth)
 
     expect(response.status).toBe(401)
     const body = await response.json()
-    expect(body.code).toBe('UNAUTHORIZED')
+    expect(body.error.code).toBe('UNAUTHORIZED')
+  })
+
+  it('gives custom error handlers a safe redirect target and keeps API responses uniform', async () => {
+    const error = new GauError(ErrorCodes.UNAUTHORIZED, { redirectUrl: 'javascript:alert(1)' })
+    const request = new Request('http://localhost/api/auth/session')
+    let value: string | undefined
+    const { auth } = setup({
+      hooks: {
+        onError: ({ error }) => {
+          value = error.redirectUrl
+          return new Response('private content', { status: 418 })
+        },
+      },
+    })
+    const response = await handleError({ error, request }, auth)
+    expect(value).toBe('/')
+    expect(response.status).toBe(401)
+    expect(await response.json()).toEqual({ error: { code: 'UNAUTHORIZED', message: 'Unauthorized' } })
   })
 })

@@ -1,141 +1,181 @@
 ---
 title: Hooks
-description: Extend and customize gau's OAuth flow using hooks.
+description: Run your own code during sign-in, account linking, sign-out and errors.
 ---
 
-import Aside from 'starlight-plugin-icons/components/Aside.astro'
+Configure hooks under `hooks` in `createAuth`. Every hook can be async.
 
-`gau` exposes hooks to let you intercept and customize the OAuth flow. You can modify user profiles, block linking, or take over the response entirely.
-
-Hooks are configured in `createAuth` and receive context about the current request (provider, tokens, user info, etc.).
-
-Hook syntax:
-
-```ts title="auth.ts"
-import { createAuth } from '@rttnd/gau/core'
+```ts
+import { createAuth } from '@rttnd/gau'
+import { MemoryAdapter } from '@rttnd/gau/adapters/memory'
 import { GitHub } from '@rttnd/gau/oauth'
 
 export const auth = createAuth({
-  providers: [
-    GitHub({ clientId: process.env.AUTH_GITHUB_ID!, clientSecret: process.env.AUTH_GITHUB_SECRET! }),
-  ],
-  onHook: async (context) => {
-    return { handled: false }
+  adapter: MemoryAdapter(),
+  providers: [GitHub({ clientId: process.env.GITHUB_CLIENT_ID!, clientSecret: process.env.GITHUB_CLIENT_SECRET! })],
+  jwt: { secret: process.env.AUTH_SECRET! },
+  hooks: {
+    onCreateUser({ providerId }) {
+      return { role: providerId === 'github' ? 'member' : 'user' }
+    },
+    onSignIn({ user, providerId, isNewUser, isLinking }) {
+      console.log('Signed in', { userId: user.id, providerId, isNewUser, isLinking })
+    },
+    onError({ error }) {
+      console.error(error.code, error.message)
+    },
   },
 })
 ```
 
-### Auth flow
+## Guard hooks and observer hooks
 
-Two common paths run through the callback handler:
+Guard hooks run before gau writes anything and can stop the sign-in. If a guard hook throws, the sign-in fails with `AUTH_HOOK_FAILED`. The original error reaches `onError` as the error's `cause`, and the client receives a public error message and code.
 
-#### Sign-in
-- User initiates sign-in (`GET /api/auth/:provider`)
-- Browser is redirected back with `?code=&state=`
-- `gau` validates state/CSRF + PKCE, finds provider
-- Provider validates `code` -> returns `{ tokens, user (provider profile) }`
-- [`onOAuthExchange`](#onoauthexchange) runs
-  - If it returns `{ handled: true, response }`: `gau` clears temp cookies and returns your response (STOP)
-  - Otherwise, continue
-- [`mapExternalProfile`](#mapexternalprofile) runs to adjust `providerUser`
-- If provider is link-only: `gau` returns 400 (STOP)
-- `gau` finds/creates a user and links account (first time) or updates tokens (existing)
-- [`onAfterLinkAccount`](#onafterlinkaccount) runs with action 'link' or 'update'
-- Session is created and response is returned
+- `onOAuthExchange`
+- `mapExternalProfile`
+- `onBeforeSignIn`
+- `onBeforeLinkAccount`
+- `onCreateUser`
 
-#### Linking
-- User initiates linking while signed in (`GET /api/auth/link/:provider`)
-- Browser is redirected back with `?code=&state=`
-- `gau` validates state/CSRF + PKCE, finds provider
-- Provider validates `code` → returns `{ tokens, user (provider profile) }`
-- [`onOAuthExchange`](#onoauthexchange) runs
-  - If it returns `{ handled: true, response }`: `gau` clears temp cookies and returns your response (STOP)
-  - Otherwise, continue
-- [`mapExternalProfile`](#mapexternalprofile) runs to adjust `providerUser`
-- [`onBeforeLinkAccount`](#onbeforelinkaccount) runs: may block linking (return `allow:false` or custom response)
-- `gau` links the account and persists tokens
-- [`onAfterLinkAccount`](#onafterlinkaccount) runs with action 'link'
-- Session is (re)created and response is returned
+Observer hooks run after the action is complete. They can't stop it. If an observer throws, gau passes the error to `onError` and the action still succeeds.
 
-### Hooks
+- `onAfterLinkAccount`
+- `onSignIn`
+- `onSignOut`
+- `onError`
 
-#### onOAuthExchange
+[Plugins](/guides/plugins/) can add hooks too. Plugin hooks run before your hooks.
 
-> Receives `{ request, providerId, state, code, codeVerifier, callbackUri, redirectTo, cookies, providerUser, tokens, isLinking, sessionUserId }`
-> Return `{ handled: true, response }` to stop; `{ handled: false }` to continue.
+## Order during a sign-in
 
-When it runs:
-- **After** `provider.validateCallback` returns tokens and provider profile.
-- **Before** any profile mapping, link-only checks, user lookup/linking/creation, or token update.
+For an OAuth sign-in or link, the hooks run in this order:
 
-Use it to:
-- Capture raw provider tokens and short-circuit with a custom Response.
-- Perform a custom token exchange and return results directly.
+1. `onOAuthExchange`, right after the provider returns the profile and tokens.
+2. `mapExternalProfile`.
+3. `onBeforeSignIn`, including for an existing account.
+4. `onBeforeLinkAccount`, when a new account is about to be linked or a new user created.
+5. `onCreateUser`, when a new user is about to be created.
+6. `onAfterLinkAccount`, after the account is written.
+7. `onSignIn`, before the response is sent.
 
+Email sign-in runs steps 3 to 7.
 
-Snippet:
+## `onOAuthExchange`
 
-```ts
-onOAuthExchange: async ({ tokens }) => {
-  const access = tokens.accessToken()
-  // optionally: const refresh = tokens.refreshToken?.()
-  return { handled: false }
-}
-```
+Runs after the provider callback is validated, before gau looks up or creates a user. It runs only for OAuth, OIDC and OpenID 2.0 providers.
 
-#### mapExternalProfile
+Return `{ handled: true, response }` to send your own response instead. gau then doesn't create a user, link an account or start a session. Cookies you set on `cookies` are sent with your response. For requests that aren't browser navigations, a handled response with a status of 400 or more becomes an `AUTH_HOOK_FAILED` error. Return nothing or `{ handled: false }` to continue normally.
 
-When it runs (timeline):
-- After onOAuthExchange (if not short-circuited)
-- Before link-only enforcement and any persistence.
+Context:
 
-Use it to:
-- Normalize or augment providerUser (name/email/avatar fields).
+- `request`, `providerId`
+- `providerUser`: the profile from the provider.
+- `tokens`: the provider tokens. See [Tokens](#tokens).
+- `isLinking`: `true` when a signed-in user is linking the provider.
+- `sessionUserId`: the signed-in user's ID when linking.
+- `state`, `code`, `codeVerifier`, `callbackUri`, `redirectTo`. `code` is empty for OpenID 2.0; read the assertion from `request.url`.
+- `cookies`: staged response cookies. They are sent only if the sign-in succeeds or your response is used.
 
-```ts
-mapExternalProfile: async ({ providerUser }) => ({
-  name: providerUser.name?.trim(),
-  avatar: providerUser.avatar ?? undefined,
-})
-```
+See [Xbox and Minecraft tokens](/advanced/xbox-minecraft/) for an example.
 
-#### onBeforeLinkAccount
+## `mapExternalProfile`
 
-When it runs (timeline):
-- Only when an account is about to be linked (new link for a user).
-- After mapExternalProfile and (for sign-in) after user lookup/creation.
+Returns fields to merge into the provider profile, such as a different `name` or `avatar`. Return `null` or nothing to keep the profile as it is.
 
-Use it to:
-- Gate account linking with custom business logic (entitlements, org membership, etc.).
+It can't change the provider account ID, and it can't mark an email as verified. If you return a different `email`, gau treats it as unverified.
+
+Context: `request`, `providerId`, `providerUser`, `tokens`, `isLinking`.
+
+## `onBeforeSignIn`
+
+Use this guard for rules that apply to every sign-in, including a returning user. It runs after gau resolves the identity and before any user or account write. The context includes `request`, `providerId`, `method` (`'oauth'` or `'email'`) and:
+
+- `action`: `'create'`, `'signIn'`, `'autoLink'` or `'link'`. The last two distinguish automatic linking by email from an explicit link by a signed-in user.
+- `user`: the resolved user, or `null` for a new user.
+- `verifiedEmail`: the address verified during this attempt, or `null`. The stored user's address can differ.
+
+Return `{ allow: false }` to refuse with `FORBIDDEN`. Return nothing or `{ allow: true }` to continue. For example, to require a verified company address on every attempt:
 
 ```ts
-onBeforeLinkAccount: async ({ userId, providerId }) => {
-  const allowed = await checkEntitlements(userId, providerId)
-  if (!allowed)
-    return { allow: false }
-  return { allow: true }
-}
+hooks: {
+  onBeforeSignIn({ verifiedEmail }) {
+    if (!verifiedEmail?.endsWith('@example.com'))
+      return { allow: false }
+  },
+},
 ```
 
-You can also return a custom Response:
+## `onBeforeLinkAccount`
 
-```ts
-return { allow: false, response: new Response('blocked', { status: 403 }) }
-```
+Runs before a new account is linked, including the first account of a new user. It doesn't run when someone signs in with an account that is already linked.
 
-#### onAfterLinkAccount
+Return `{ allow: false }` to refuse. gau then fails with `LINKING_NOT_ALLOWED`. If you also return a `response`, gau sends it instead, but only for browser navigations. Other requests get the error with your response's status, when it is 400 or more. Return nothing or `{ allow: true }` to continue.
 
-When it runs (timeline):
-- After the account has been linked for the first time (action: 'link').
-- After an existing linked account's tokens were updated on sign-in (action: 'update').
+Context:
 
-Use it to:
-- Audit/log, notify, enqueue background work, or sync data.
+- `request`, `providerId`, `providerUser`, `isLinking`
+- `userId`: the user the account will belong to. For a new user, this ID is reserved but the user doesn't exist yet.
+- `method`: `'oauth'` or `'email'`. `tokens` is set only when `method` is `'oauth'`, so check `method` first.
 
-```ts
-onAfterLinkAccount: async ({ action, providerId, userId }) => {
-  // audit/log, enqueue jobs, etc.
-}
-```
+## `onCreateUser`
 
-<Aside type="tip" icon="i-ph:lightbulb-bold">See the Minecraft/Xbox cookbook for a real-world example that uses these hooks.</Aside>
+Runs before a new user is written. Return extra columns for the user, such as `role`. Your adapter must store any custom columns. gau ignores `id`, `email`, `emailVerified` and `sessionVersion` in the result.
+
+Context:
+
+- `request`, `providerId`
+- `email`: the new user's email. It is set only when the provider verified it, and is `null` otherwise.
+- `profile`: the provider profile. Its `email` may be unverified, so check `profile.emailVerified` before you trust it.
+
+Don't grant privileges based on profile fields the provider doesn't verify.
+
+## `onAfterLinkAccount`
+
+Observes a successful account write.
+
+Context: everything `onBeforeLinkAccount` receives, plus:
+
+- `action`: `'link'` for a new account, including a new user's first account, or `'update'` when an OAuth sign-in or link updated an existing account. Refreshing tokens with `auth.getAccessToken` doesn't run this hook.
+- `account`: the stored account, including its tokens. Keep the tokens on the server.
+
+## `onSignIn`
+
+Observes a completed sign-in or link, before the response is sent.
+
+Context:
+
+- `request`, `auth`, `providerId`
+- `user`: the signed-in user.
+- `method`: `'oauth'` or `'email'`.
+- `isLinking`: `true` for a link to a signed-in user.
+- `isNewUser`: `true` when the user was just created.
+- `cookies`: set cookies on the response.
+
+## `onSignOut`
+
+Observes a sign-out, after the session cookies are staged for deletion.
+
+Context:
+
+- `request`, `auth`
+- `cookies`: set or delete cookies on the response.
+- `getServerSession()`: returns the session being signed out, including verified claims and linked accounts' tokens, or `null` without a valid session. When signing out everywhere, it reads the session from before revocation. Keep it on the server. For the client-safe form, pass it to `toClientSession(session, auth)`.
+
+## `onError`
+
+Observes errors from the auth routes, and failures of observer hooks.
+
+Context: `error`, a `GauError` with `code`, `message` and `status`, and `request`.
+
+Return a `Response` to replace gau's error response. gau uses it only for browser navigations. API requests always get gau's JSON error. If `onError` throws, gau logs the error code and responds as usual. See [Error handling](/guides/error-handling/).
+
+## Tokens
+
+`tokens` is a plain object. Each field is missing or `null` when the provider didn't return it:
+
+- `accessToken`, `refreshToken`, `idToken`
+- `expiresAt`: when the access token expires, in epoch seconds.
+- `tokenType`, `scope`
+
+For OpenID 2.0 providers, such as Steam, `tokens` is an empty object.

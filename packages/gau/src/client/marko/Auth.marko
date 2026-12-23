@@ -1,40 +1,66 @@
 import type { GauSession } from "@rttnd/gau";
 import type { MarkoAuthValue } from "@rttnd/gau/client/marko";
+import type { AuthClientOptions, ClientPluginMap } from "@rttnd/gau/client/vanilla";
+import { createEmptyClientSession, ErrorCodes, GauClientError } from "@rttnd/gau/client/marko";
 client import { createMarkoAuth } from "@rttnd/gau/client/marko";
 
 export interface Input {
   session?: GauSession;
   baseUrl?: string;
+  scheme?: string;
+  strategy?: AuthClientOptions["strategy"];
+  /** Returns the store. Runs only in the browser, because Marko can't serialize a store. */
+  tokenStore?: () => AuthClientOptions["tokenStore"];
+  onSessionError?: (error: unknown | null) => void;
+  fetchOrigins?: string[];
+  /** Returns the client plugins. Runs only in the browser, because Marko can't serialize plugins. */
+  plugins?: () => ClientPluginMap;
 }
 
-<let/session=input.session ?? { user: null, session: null, accounts: null, providers: [] }>
-<let/isLoading=!input.session>
-<let/controller=(undefined as ReturnType<typeof createMarkoAuth> | undefined)>
+<const/hydrated=(input.strategy === "token" ? undefined : input.session)>
+<let/session=hydrated ?? createEmptyClientSession()>
+<let/sessionError=(null as unknown | null)>
+<let/isLoading=!hydrated>
+<let/pluginState=({} as Readonly<Record<string, unknown>>)>
+<let/controller=(undefined as ReturnType<typeof createMarkoAuth<unknown, ClientPluginMap>> | undefined)>
 <lifecycle
   onMount() {
     controller = createMarkoAuth({
       session: input.session,
       baseUrl: input.baseUrl,
+      scheme: input.scheme,
+      strategy: input.strategy,
+      tokenStore: input.tokenStore?.(),
+      onSessionError(error) {
+        sessionError = error;
+        input.onSessionError?.(error);
+      },
+      fetchOrigins: input.fetchOrigins,
+      plugins: input.plugins?.(),
       onSession(next) { session = next; },
+      onPluginState(next) { pluginState = next; },
       onLoading(next) { isLoading = next; },
     });
   }
-  onUpdate() {
-    if (input.session) controller?.setSession(input.session);
-  }
   onDestroy() { controller?.dispose(); }
 />
+<script>
+  if (input.session) controller?.setSession(input.session);
+</script>
 <const/ready() {
-  if (!controller) throw new Error("Auth is not ready in the browser yet.");
+  if (!controller) throw new GauClientError(ErrorCodes.CLIENT_FLOW_FAILED, undefined, "Auth is not ready in the browser yet.");
   return controller;
 }>
 <return=({
+  ...controller?.pluginActions,
   session,
   isLoading,
-  refresh: () => ready().refresh(),
-  signIn: (provider: string, options?: any) => ready().signIn(provider, options),
-  linkAccount: (provider: string, options?: any) => ready().linkAccount(provider, options),
-  signOut: () => ready().signOut(),
-  unlinkAccount: (provider) => ready().unlinkAccount(provider),
+  sessionError,
+  pluginState,
+  refresh: async () => ready().refresh(),
+  signIn: async (provider: string, options?: any) => ready().signIn(provider, options),
+  linkAccount: async (provider: string, options?: any) => ready().linkAccount(provider, options),
+  signOut: async (options) => ready().signOut(options),
+  unlinkAccount: async (provider) => ready().unlinkAccount(provider),
   fetch: (resource, options) => ready().fetch(resource, options),
 } as MarkoAuthValue)/>

@@ -1,5 +1,6 @@
-import type { AuthUser, OAuthProvider, OAuthProviderConfig } from '../index'
-import { createOAuthAuthorizationUrl, createOAuthClientResolver, refreshOAuthAccessToken } from '../utils'
+import type { AuthUser, Built, InferredConfig, OAuth2Provider, OAuthProviderConfig } from '../index'
+import { codeFlowProvider } from '../codeFlow'
+import { fetchProfileJson, requireSubject } from '../utils'
 
 const GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth'
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token'
@@ -10,64 +11,43 @@ interface GoogleUser {
   name: string
   email: string | null
   email_verified: boolean
+  hd?: string
   picture: string | null
   [key: string]: unknown
 }
 
-async function getUser(accessToken: string): Promise<AuthUser> {
+async function getUser({ accessToken }: { accessToken: string }): Promise<AuthUser> {
   const response = await fetch(GOOGLE_USERINFO_URL, {
     headers: {
       'Authorization': `Bearer ${accessToken}`,
       'User-Agent': 'gau',
     },
   })
-  const data: GoogleUser = await response.json()
+  const data = await fetchProfileJson(response) as GoogleUser
+  // Google can vouch for current ownership of Gmail and hosted Workspace addresses only.
+  const authoritative = typeof data.email === 'string' && data.email.trim().length > 0 &&
+    (/^[^@\s]+@gmail\.com$/i.test(data.email) || (typeof data.hd === 'string' && data.hd.trim().length > 0))
 
   return {
-    id: data.sub,
+    id: requireSubject(data.sub),
     name: data.name,
     email: data.email,
-    emailVerified: data.email_verified,
+    emailVerified: data.email_verified === true && authoritative,
     avatar: data.picture,
     raw: data,
   }
 }
 
-export function Google(config: OAuthProviderConfig): OAuthProvider<'google'> {
-  const getClient = createOAuthClientResolver(config)
-
-  return {
-    id: 'google',
-    linkOnly: config.linkOnly,
-    requiresRedirectUri: true,
-
-    async getAuthorizationUrl(state, codeVerifier, options) {
-      const scopes = options?.scopes ?? config.scope ?? ['openid', 'email', 'profile']
-      return createOAuthAuthorizationUrl({
-        client: getClient(options?.redirectUri),
-        authorizationUrl: GOOGLE_AUTH_URL,
-        state,
-        codeVerifier,
-        scopes,
-        configParams: config.params,
-        params: options?.params,
-      })
-    },
-
-    async validateCallback(code: string, codeVerifier: string, redirectUri?: string) {
-      const client = getClient(redirectUri)
-      const tokens = await client.validateAuthorizationCode(GOOGLE_TOKEN_URL, code, codeVerifier)
-      const user = await getUser(tokens.accessToken())
-      return { tokens, user }
-    },
-
-    async refreshAccessToken(refreshToken) {
-      return refreshOAuthAccessToken({
-        tokenUrl: GOOGLE_TOKEN_URL,
-        clientId: config.clientId,
-        clientSecret: config.clientSecret,
-        refreshToken,
-      })
-    },
-  }
+export function Google<const TId extends string = 'google', const TLinkOnly extends boolean = false>(config: OAuthProviderConfig & InferredConfig<TId, TLinkOnly>): Built<OAuth2Provider<TId>, TLinkOnly>
+export function Google(config: OAuthProviderConfig): OAuth2Provider {
+  return codeFlowProvider({
+    ...config,
+    id: config.id ?? 'google',
+    scopes: config.scopes ?? ['openid', 'email', 'profile'],
+    authorizationEndpoint: GOOGLE_AUTH_URL,
+    tokenEndpoint: GOOGLE_TOKEN_URL,
+    auth: { tokenEndpointAuthMethod: 'client_secret_post', clientSecret: config.clientSecret },
+    refresh: {},
+    readUser: getUser,
+  })
 }

@@ -1,0 +1,97 @@
+---
+title: Rust
+description: Sign in to a gau server from a native Rust app.
+---
+
+The `gau-client` crate (version `0.1.0`) signs a native Rust app in to a gau server without Tauri. It requires Rust 1.88 or later and runs on Tokio.
+
+## Server requirements
+
+- The `auto` (default) or `token` [session strategy](/guides/configuration/).
+- For custom-scheme callbacks, the app's scheme in `redirectSchemes`, such as `['com.example.app:']`. For loopback callbacks, set `allowLoopbackRedirects: true` in `createAuth`.
+
+Register the server's HTTP callback, such as `https://example.com/api/auth/callback/github`, with the OAuth provider as usual. The app's scheme is where gau sends the user afterwards, not the provider's callback.
+
+## Install
+
+```sh
+cargo add gau-client --features open
+```
+
+- `open` adds `open_in_browser`, which opens URLs in the system browser. Without it, pass your own opener function.
+- `keyring` adds `KeyringTokenStore` for [saving the session](#save-the-session). On Linux, building it needs the D-Bus development files and pkg-config, such as `libdbus-1-dev` and `pkg-config` on Debian and Ubuntu.
+
+The client trusts the certificates the operating system trusts, so a gau server behind a private or company certificate authority works when that authority is installed on the device. To change that or set a proxy, pass a client built with the re-exported `gau_client::reqwest` to `Client::with_http_client`.
+
+### Android
+
+Android is untested. There, the client trusts a bundled list of public certificate authorities instead of the device's. The `open` and `keyring` features don't work, so your app must supply:
+
+- a browser opener, passed to the sign-in and linking methods
+- a `TokenStore`, if the session should survive a restart
+- the `android.permission.INTERNET` permission in its manifest
+
+## Sign in
+
+Register a custom URL scheme for your app with the operating system, then start the sign-in and keep the returned value until the operating system delivers the callback URL:
+
+```rust
+use gau_client::{open_in_browser, Client};
+
+let client = Client::new("https://example.com/api/auth")?;
+
+let pending = client.sign_in(
+    "github",
+    "com.example.app://oauth/callback",
+    open_in_browser,
+)?;
+
+// In the app's deep link handler:
+if pending.matches_callback(&callback_url) {
+    pending.complete_sign_in(&callback_url).await?;
+    let session = client.session().await?;
+}
+```
+
+`Client::new` takes the full URL of the gau handler, including `basePath`. The opener should open the browser without waiting for it to close. A successful callback stores the session token in the client.
+
+Both `SignIn` and `LinkAccount` have a `matches_callback(&url)` method. It checks the destination, original query parameters and `state` without consuming the attempt. If it returns `false`, keep waiting. A matching URL can also report an error. Pass it to `complete_sign_in` or `complete_link` to consume the attempt and get the result.
+
+Drop the pending sign-in if the user closes the browser or starts again. Completing it returns:
+
+- `Error::OAuthCancelled` when the user cancelled at the provider.
+- `Error::Superseded` when the app signed out, the token was rejected and cleared, or another sign-in finished in the meantime. The pending sign-in can't change the session after that.
+- `Error::Api` when gau returns an API error.
+
+Instead of a custom scheme, `client.sign_in_loopback(provider, timeout, opener).await` waits for the callback on a random `127.0.0.1` port and gives up after `timeout`. The server must set `allowLoopbackRedirects: true` in [`createAuth`](/guides/configuration/).
+
+## Sessions and accounts
+
+- `session()` returns the user, the session claims, linked accounts and the server's providers. When gau refreshes the session, the client saves the new token, so an app that only calls `session()` stays signed in. If gau rejects the stored token with `401 SESSION_INVALID`, the client clears the token and reads the signed-out session instead.
+- `link_account(provider, redirect_to, opener).await` opens a one-time link URL in the browser; pass a matching callback URL to `complete_link(&url).await`. `link_account_loopback(...)` waits on a loopback port instead. Linking keeps the current session, so call `session()` afterwards to see the new account.
+- `unlink_account(provider)` removes a linked account, following the server's unlinking rules.
+- `sign_out(false)` clears the local token, then asks gau to sign out. The token is cleared even when it can't be read or that request fails, and the error is still returned. The token itself isn't revoked; it stays valid until it expires.
+- `sign_out(true)` also revokes all of the user's sessions. It returns `Error::Unauthorized` when the client has no token.
+
+## Save the session
+
+The client keeps the token in memory by default, so the user signs in again after a restart. To save it in the operating system's credential store, enable `keyring` and pass a `KeyringTokenStore`:
+
+```rust
+use gau_client::{Client, KeyringTokenStore};
+
+let client = Client::new("https://example.com/api/auth")?
+    .with_token_store(KeyringTokenStore::new("com.example.app", "gau-session")?);
+```
+
+Use a separate service and account name for each app and gau server. On Linux, a Secret Service keyring must be running. Windows can't save a token longer than 2,560 bytes, which large custom claims can reach.
+
+## Call your API
+
+To call your own API on the same origin, send `session_token()` as `Authorization: Bearer <token>`. gau's framework middleware may return a newer token in the `X-Refreshed-Token` header; save it with `apply_refreshed_token(&sent_token, &response)`, passing the token you sent. The client handles this header on its own requests.
+
+## Errors
+
+gau API errors are `Error::Api`. Read them with `error.code()` and `error.status()`. An HTTP failure without a gau error body is `Error::HttpStatus`.
+
+See the [crate README](https://github.com/Rettend/gau/blob/main/packages/gau-client/README.md) for more.

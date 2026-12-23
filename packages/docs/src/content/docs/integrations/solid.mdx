@@ -1,0 +1,292 @@
+---
+title: Solid
+description: How to integrate gau with Solid 2.
+---
+
+import { Steps, FileTree, Aside } from '@/components'
+
+This guide adds gau to a Solid 2 app that uses start mode from `@solidjs/vite-plugin` with server-side rendering and server functions, using GitHub as the example provider. It assumes you have a `createAuth` setup from [Getting started](/guides/getting-started/). For a persistent database, see [Drizzle](/adapters/drizzle/). Options and client APIs shared by all integrations are described in [Framework integrations](/integrations/).
+
+<br />
+
+<Steps>
+1. ##### Create the auth file
+
+    Put your `createAuth` call in `src/server/auth.ts` and wrap it with `SolidAuth`:
+
+    ```ts title="src/server/auth.ts"
+    import process from 'node:process'
+    import { createAuth } from '@rttnd/gau'
+    import { MemoryAdapter } from '@rttnd/gau/adapters/memory'
+    import { GitHub } from '@rttnd/gau/oauth'
+    import { SolidAuth } from '@rttnd/gau/solid'
+
+    export const auth = createAuth({
+      adapter: MemoryAdapter(),
+      providers: [
+        GitHub({
+          clientId: process.env.AUTH_GITHUB_ID!,
+          clientSecret: process.env.AUTH_GITHUB_SECRET!,
+        }),
+      ],
+      jwt: { secret: process.env.AUTH_SECRET! },
+    })
+
+    export type Auth = typeof auth
+
+    export const gau = SolidAuth(auth)
+    ```
+
+    For GitHub, set the callback URL to `http://localhost:5173/api/auth/callback/github` during development.
+
+2. ##### Mount the auth routes
+
+    This guide uses `filesystem-routing` for API routes. Enable start mode, server functions and the middleware file in your Vite config:
+
+    ```ts title="vite.config.ts"
+    import solid from '@solidjs/vite-plugin'
+    import { fileRoutes } from 'filesystem-routing/vite'
+    import { defineConfig } from 'vite'
+
+    export default defineConfig({
+      plugins: [
+        solid({
+          start: { middleware: './src/middleware.ts' },
+          ssr: true,
+          serverFunctions: true,
+        }),
+        fileRoutes({ httpMethods: true }),
+      ],
+    })
+    ```
+
+    Then export the handlers from a catch-all route:
+
+    ```ts title="src/routes/api/auth/[...gau].ts"
+    import { gau } from '~/server/auth'
+
+    export const { GET, POST, OPTIONS } = gau
+    ```
+
+3. ##### Add the middleware
+
+    Put the gau middleware before the API route handler:
+
+    ```ts title="src/middleware.ts"
+    import { createAPIHandler } from 'filesystem-routing/api'
+    import routes from 'virtual:file-routes'
+    import { gau } from './server/auth'
+
+    export default [
+      gau.middleware,
+      createAPIHandler(routes),
+    ]
+    ```
+
+    Add the session functions to the request event's `locals`:
+
+    ```ts title="src/global.d.ts"
+    /// <reference types="filesystem-routing/types" />
+
+    import type { GauSolidLocals } from '@rttnd/gau/solid'
+    import type { Auth } from './server/auth'
+
+    declare module '@solidjs/web' {
+      interface RequestEventLocals extends GauSolidLocals<Auth> {}
+    }
+
+    export {}
+    ```
+
+4. ##### Read the session on the server
+
+    Read the session in a server function through the request event:
+
+    ```ts title="src/server/session.ts"
+    import type { ClientSessionOf } from '@rttnd/gau'
+    import type { Auth } from './auth'
+    import { query } from '@solidjs/router'
+    import { getRequestEvent } from '@solidjs/web'
+
+    export const getSession = query(async (): Promise<ClientSessionOf<Auth>> => {
+      'use server'
+      const event = getRequestEvent()
+      if (!event)
+        throw new Error('Missing request event')
+      return event.locals.getSession()
+    }, 'session')
+    ```
+
+    `locals.getSession()` returns the client-safe session. Use `locals.getServerSession()` only in server code that needs account tokens, and never return it from a server function.
+
+5. ##### Protect a page
+
+    Check the session in every server function that returns private data:
+
+    ```ts title="src/server/items.ts"
+    import { query } from '@solidjs/router'
+    import { getRequestEvent } from '@solidjs/web'
+
+    export const getItems = query(async () => {
+      'use server'
+      const session = await getRequestEvent()!.locals.getSession()
+      if (!session.user)
+        throw new Error('Sign in to see your items.')
+      return loadItems(session.user.id) // your data access
+    }, 'items')
+    ```
+
+    To keep a page from rendering for a signed-out user, wrap it with `Protected`. It waits for the session, then renders the page for a signed-in user and otherwise navigates to the given path, `/` by default. Pass a component instead of a path to render a fallback.
+
+    ```tsx title="src/routes/account.tsx"
+    import { Protected } from '@rttnd/gau/client/solid/Protected'
+
+    export default Protected(session => (
+      <h1>Welcome, {session().user?.name}!</h1>
+    ), '/')
+    ```
+
+    `Protected` runs in the browser, so it is not a replacement for the server check. See [Protected routes](/guides/protected-routes/).
+
+6. ##### Sign in and out
+
+    Wrap your routes in `AuthProvider` and pass it the session from the server, so the first render already shows the signed-in state:
+
+    ```tsx title="src/App.tsx"
+    import type { ParentProps } from 'solid-js'
+    import type { Auth } from '~/server/auth'
+    import { AuthProvider } from '@rttnd/gau/client/solid'
+    import { createSignal, Loading } from 'solid-js'
+    import { getSession } from '~/server/session'
+    import { Router } from './router'
+
+    export default function App() {
+      return <Router>{props => <AppContent>{props.children}</AppContent>}</Router>
+    }
+
+    function AppContent(props: ParentProps) {
+      const [session] = createSignal(() => getSession(), { deferStream: true })
+
+      return (
+        <Loading fallback={<p>Loading session…</p>}>
+          <AuthProvider<Auth> session={session}>
+            {props.children}
+          </AuthProvider>
+        </Loading>
+      )
+    }
+    ```
+
+    `session` accepts a value or an accessor. Without it, the client fetches the session after it mounts, and `isLoading()` is `true` until then.
+
+    Create a typed `useAuth` helper:
+
+    ```ts title="src/lib/auth.ts"
+    import type { Auth } from '~/server/auth'
+    import { useAuth as useAuthCore } from '@rttnd/gau/client/solid'
+
+    export const useAuth = () => useAuthCore<Auth>()
+    ```
+
+    Use it in a component. `session`, `isLoading` and `sessionError` are accessors:
+
+    ```tsx title="src/routes/index.tsx"
+    import { Show } from 'solid-js'
+    import { useAuth } from '~/lib/auth'
+
+    export default function Home() {
+      const auth = useAuth()
+
+      return (
+        <Show
+          when={auth.session().user}
+          fallback={<button onClick={() => auth.signIn('github')}>Sign in with GitHub</button>}
+        >
+          <p>Welcome, {auth.session().user?.name}!</p>
+          <button onClick={() => auth.signOut()}>Sign out</button>
+        </Show>
+      )
+    }
+    ```
+
+    See [Framework integrations](/integrations/#useauth) for everything `useAuth()` returns and the `AuthProvider` props.
+
+    <Aside type="note" title="Auth server on another origin">
+      Set `baseUrl` to the full URL of the auth routes, such as `<AuthProvider baseUrl={import.meta.env.VITE_API_URL} strategy="token">`, and add your app's origin to [`trustedOrigins`](/guides/configuration/#trustedorigins) on the auth server. If the two origins can share cookies, see [Cookie mode and token mode](/integrations/#cookie-mode-and-token-mode).
+    </Aside>
+
+</Steps>
+
+## File structure
+
+<FileTree>
+  - src
+    - lib
+      - auth.ts
+    - server
+      - auth.ts
+      - session.ts
+    - routes
+      - api
+        - auth
+          - [...gau].ts
+      - account.tsx
+      - index.tsx
+    - App.tsx
+    - global.d.ts
+    - middleware.ts
+    - router.ts
+  - vite.config.ts
+</FileTree>
+
+See the [Solid example](https://github.com/Rettend/gau/tree/main/packages/example-solid) for a complete app.
+
+## Cross-origin server functions
+
+A Tauri app, or a front end served from another origin, calls your server functions across origins with a bearer token. Three parts need setting up.
+
+In the browser entry point, call `configureServerFunctions` once with the full URL of the server-function endpoint. Share a vanilla client with `AuthProvider` so both use the same token store and auth URL:
+
+```tsx title="src/client.tsx"
+import { AuthProvider, configureServerFunctions } from '@rttnd/gau/client/solid'
+import { createAuthClient } from '@rttnd/gau/client/vanilla'
+
+const client = createAuthClient({
+  baseUrl: 'https://api.example.com/api/auth',
+  strategy: 'token',
+  scheme: 'myapp', // For Tauri
+})
+
+configureServerFunctions({ client, endpoint: 'https://api.example.com/_server' })
+
+export function App() {
+  return <AuthProvider client={client}>{/* routes */}</AuthProvider>
+}
+```
+
+`endpoint` defaults to `'/_server'`. Its origin must match `baseUrl` or appear in the client's `fetchOrigins`. Otherwise configuration throws `UNTRUSTED_HOST`. In token mode, requests omit cookies and use the stored bearer token unless you supplied an `Authorization` header. Only a successful response from the endpoint's own origin can refresh that token.
+
+Instead of passing `client`, you can pass `baseUrl`, `strategy`, `tokenStore` and `fetchOrigins` directly. By default, `baseUrl` is `/api/auth` on the endpoint's origin. In a browser, explicitly select `'token'` for bearer requests. `prepareRequest` runs after gau adds credentials, and `fetch` lets you supply a custom transport. `configureServerFunctions` does nothing on the server.
+
+On the server, add the front end's origin to [`trustedOrigins`](/guides/configuration/#trustedorigins) in `createAuth`, so the auth routes accept it:
+
+```ts title="src/server/auth.ts"
+export const auth = createAuth({
+  // ...
+  trustedOrigins: ['tauri://localhost', 'http://tauri.localhost'],
+})
+```
+
+Solid checks the origin of server-function requests itself. Allow the same origins in a server-functions setup module:
+
+```ts title="src/server-functions-setup.ts"
+import { configureServerFunctionsServer } from '@solidjs/web/server-functions/server'
+
+configureServerFunctionsServer({
+  csrf: { origin: ['tauri://localhost', 'http://tauri.localhost'] },
+})
+```
+
+Solid then answers preflight requests from these origins and adds CORS headers that let the client read `X-Refreshed-Token`. If the front end sends cookies instead of a bearer token, also set `allowCredentials: true`. Keep `gau.middleware`, so sessions are attached and refreshed.
+
+Register the module with `serverFunctions: { serverSetup: './src/server-functions-setup.ts' }` in the Solid Vite plugin. See the `@solidjs/vite-plugin` README for details.

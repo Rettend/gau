@@ -3,159 +3,230 @@ title: Email
 description: Sign in with an email code or magic link.
 ---
 
-The email provider sends a six-digit code, a sign-in link, or both. Add it to your provider list alongside social logins, or use it on its own.
+import { Steps, Tabs, TabItem } from '@/components'
 
-### Environment variables
+The email provider sends a six-digit code, a sign-in link, or both. Use it on its own or next to other providers.
 
-```txt title=".env"
-AUTH_SECRET=
-RESEND_TOKEN=
-EMAIL_FROM=My App <login@example.com>
-```
+## Set up
 
-Verify your sending domain in [Resend](https://resend.com/domains). For development, `onboarding@resend.dev` can send to the email address on your Resend account.
+<Steps>
 
-### Config
+1. ##### Choose a sender
 
-```ts title="auth.ts"
-import process from 'node:process'
-import { createAuth } from '@rttnd/gau'
-import { DrizzleAdapter } from '@rttnd/gau/adapters/drizzle'
-import { Email } from '@rttnd/gau/email'
-import { Resend } from '@rttnd/gau/email/resend'
-import { db } from './db'
-import { Accounts, Users, Verification } from './schema'
+   gau sends email through one of these senders, or through [your own function](#custom-sender).
 
-export const auth = createAuth({
-  adapter: DrizzleAdapter(db, Users, Accounts, Verification),
-  providers: [
-    Email({
-      from: process.env.EMAIL_FROM!,
-      send: Resend({ apiKey: process.env.RESEND_TOKEN! }),
-      mode: 'both',
-    }),
-  ],
-  jwt: { secret: process.env.AUTH_SECRET! },
-})
-```
+    <Tabs>
+      <TabItem label="Resend">
+        `Resend` uses Resend's HTTP API and needs no extra package. Verify your sending domain in [Resend](https://resend.com/domains). While testing, `onboarding@resend.dev` can send to the email address on your Resend account.
 
-Use your framework's usual Gau handler and session setup. See [Getting Started](/guides/getting-started/) if this is your first provider.
+        ```ts
+        import { Resend } from '@rttnd/gau/email/resend'
 
-### Verification storage
+        const send = Resend({ apiKey: process.env.RESEND_TOKEN! })
+        ```
+      </TabItem>
+      <TabItem label="Cloudflare">
+        `Cloudflare` uses [Cloudflare Email Service](https://developers.cloudflare.com/email-service/) through its REST API:
 
-Follow the shared [verification storage setup](/adapters/drizzle/#verification-storage) for the schema and adapter configuration.
+        ```ts
+        import { Cloudflare } from '@rttnd/gau/email/cloudflare'
 
-Email uses this storage for short-lived challenges and sending limits. Gau removes expired records when it starts a new email request.
+        const send = Cloudflare({ accountId: env.CLOUDFLARE_ACCOUNT_ID, apiToken: env.CLOUDFLARE_API_TOKEN })
+        ```
 
-### Sign in
+        In a Worker, you can pass an email sending binding instead: `Cloudflare({ binding: env.EMAIL })`.
 
-Use `signIn` from the vanilla client or your framework's `useAuth()` helper:
+        Sending to any recipient requires Workers Paid and a domain that uses Cloudflare DNS. Check Cloudflare's docs for current availability and pricing.
+      </TabItem>
+      <TabItem label="SMTP">
+        `SMTP` works with self-hosted mail servers and with services such as Amazon SES through their SMTP credentials. It runs on Node and Bun, not in Workers, and needs `nodemailer`:
+
+        ```sh
+        bun add nodemailer
+        ```
+
+        ```ts
+        import { SMTP } from '@rttnd/gau/email/smtp'
+
+        const send = SMTP({
+          host: 'mail.example.com',
+          port: 465,
+          secure: true,
+          auth: { user: process.env.SMTP_USER!, pass: process.env.SMTP_PASSWORD! },
+        })
+        ```
+
+        `SMTP` also accepts a connection URL string.
+      </TabItem>
+    </Tabs>
+
+2. ##### Add the provider
+
+   ```txt title=".env"
+   AUTH_SECRET=
+   AUTH_BASE_URL=https://example.com
+   RESEND_TOKEN=
+   EMAIL_FROM=My App <login@example.com>
+   ```
+
+   ```ts title="auth.ts"
+   import process from 'node:process'
+   import { createAuth } from '@rttnd/gau'
+   import { DrizzleAdapter } from '@rttnd/gau/adapters/drizzle'
+   import { Email } from '@rttnd/gau/email'
+   import { Resend } from '@rttnd/gau/email/resend'
+   import { db } from './db'
+   import { Accounts, Users, Verification } from './schema'
+
+   export const auth = createAuth({
+     adapter: DrizzleAdapter(db, { users: Users, accounts: Accounts, verification: Verification }),
+     baseURL: process.env.AUTH_BASE_URL!,
+     jwt: { secret: process.env.AUTH_SECRET! },
+     providers: [
+       Email({
+         from: process.env.EMAIL_FROM!,
+         send: Resend({ apiKey: process.env.RESEND_TOKEN! }),
+         mode: 'both',
+       }),
+     ],
+   })
+   ```
+
+   Set `baseURL` to your app's public URL. gau builds the links in emails from it. `createAuth` throws without it unless gau runs in [development mode](/guides/configuration/), where it uses the request's URL instead. Development mode is on in a development build, such as a Vite dev server. Without a bundler, as in a plain Bun or Node server, it is on only when `NODE_ENV` is exactly `development`.
+
+3. ##### Tell gau the client's address
+
+   gau limits how many emails it sends. One of those limits is per client IP address, but gau doesn't trust forwarded headers, so you tell it the address with `rateLimit.getClientAddress`. Outside development, `createAuth` throws unless you set it or `rateLimit.total`, a limit for the whole app. Every visitor shares that total, so one person sending to many addresses can use it up and block email sign-in for everyone until the hour is over.
+
+   Return the address from a source your server trusts:
+
+    <Tabs>
+      <TabItem label="Bun.serve">
+        ```ts title="server.ts"
+        import { createAuth, createHandler } from '@rttnd/gau'
+        import { Email } from '@rttnd/gau/email'
+
+        const auth = createAuth({
+          // ...
+          providers: [
+            Email({
+              // ...
+              rateLimit: {
+                getClientAddress: request => server.requestIP(request)?.address ?? null,
+              },
+            }),
+          ],
+        })
+
+        const handler = createHandler(auth)
+        const server = Bun.serve({
+          routes: { '/api/auth/*': request => handler(request) },
+        })
+        ```
+      </TabItem>
+      <TabItem label="Cloudflare Workers">
+        Cloudflare sets `CF-Connecting-IP` on every request that reaches a Worker, and clients can't override it.
+
+        ```ts
+        Email({
+          // ...
+          rateLimit: {
+            getClientAddress: request => request.headers.get('CF-Connecting-IP'),
+          },
+        })
+        ```
+      </TabItem>
+    </Tabs>
+
+   Behind your own reverse proxy, read the header the proxy sets, such as `X-Real-IP`, but only if the proxy always overwrites it. Returning `null` skips the per-IP limit for that request.
+
+4. ##### Add sign-in to your app
+
+   Use your framework's gau handler and session setup as for any provider. See [Getting started](/guides/getting-started/) if this is your first provider, then follow [Sign in](#sign-in) below.
+
+</Steps>
+
+## Sign in
+
+Call `signIn` from the vanilla client or your framework's `useAuth()` twice: once with the email address, then with the code the user enters.
 
 ```ts
-const result = await client.signIn('email', {
-  email: 'you@example.com',
-})
+const result = await authClient.signIn('email', { email: 'you@example.com' })
 
-// Save result.challengeId while the user enters their code.
-await client.signIn('email', {
+// Keep result.challengeId while the user reads their email.
+await authClient.signIn('email', {
   challengeId: result.challengeId,
   code: '123456',
 })
 ```
 
-The first call returns `status: 'verification-required'`, `challengeId`, `expiresAt` in milliseconds, and `retryAfter` in seconds. The second returns `status: 'authenticated'` and refreshes the client's session. Errors reject the promise with a message, `code`, and HTTP `status`.
+The first call returns `status: 'verification-required'`, the `challengeId`, `expiresAt` in milliseconds since the epoch, and `retryAfter` in seconds. The second returns `status: 'authenticated'` and loads the new session. Failures reject with a `GauClientError` that has a `code` and, when the server responded, an HTTP `status`. Too many emails reject with `EMAIL_RATE_LIMITED`, and a wrong, used or expired code with `EMAIL_VERIFICATION_INVALID`.
 
-Request another email by calling `signIn('email', { email })` again after `retryAfter`. Keep the new challenge ID. Earlier emails remain valid until they expire or are used.
+To send another email, call `signIn('email', { email })` again after `retryAfter` seconds and keep the new challenge ID. Earlier emails stay valid until they expire or are used.
 
-The client keeps verification proof in the current tab's session storage. Enter the code in the tab or app where you requested it; you can read the email on another device. After a reload, your UI also needs to restore the challenge ID, or ask for another email.
+Enter the code in the same tab or app that requested it. You can read the email on another device. The client keeps a secret for this challenge in memory and, when available, in `sessionStorage` so it survives a reload. Your app must keep the challenge ID. If you switch accounts, sign out, or try to use a sign-in code for linking, the client rejects the attempt with `INVALID_PROOF`. Request a new email for the intended action.
 
-### Magic links
+gau trims and lowercases email addresses. It doesn't remove dots or `+` tags. An address with a display name, quotes, or other special syntax, such as `Ann <ann@example.com>`, is rejected with "Enter a valid email address."
 
-Set `mode: 'link'` to send only a link, or `mode: 'both'` to include a code too. The default is `'code'`.
+## Magic links
 
-Open the link in the browser where you requested it, then press **Continue**. Visiting the link alone does not use it, so ordinary email previews cannot consume it. Opening it in another browser shows a message asking you to return to the original browser or enter the code there.
+Set `mode: 'link'` to send only a link, or `mode: 'both'` to send a code and a link. The default is `'code'`.
 
-Pass `redirectTo` when requesting the email to choose where the link sends the user after sign-in. It must be a URL on the same origin as the auth handler. Code verification updates the session without navigating; your app can navigate afterward.
+The link opens a page with a **Sign in** button, or **Link email** when the user is adding an address to their account. Opening the link alone doesn't use it, so email scanners and link previews can't consume it. The user must press the button in the browser where they asked for the email; in any other browser, gau shows a message asking them to go back to that browser or enter the code there.
+
+Pass `redirectTo` when asking for the email to choose where the link takes the user after sign-in. It must be a path or a URL on your app's origin or one of its `trustedOrigins`. Code sign-in updates the session without navigating, so your app navigates afterwards.
 
 ```ts
-await client.signIn('email', {
+await authClient.signIn('email', {
   email: 'you@example.com',
   redirectTo: '/dashboard',
 })
 ```
 
-Codes and links expire after 10 minutes by default. Each challenge can be used once. When an email contains both, using either invalidates the other.
+Codes and links expire after 10 minutes by default. Each email can be used once. When it contains both, using one cancels the other.
 
-Tauri uses codes and receives a session token after verification. Use `'code'` or `'both'`; token sessions omit the link.
+Apps that use bearer-token sessions, such as [Tauri](/runtimes/tauri/) apps, can only use codes. In `'both'` mode they get emails without the link. In `'link'` mode their request fails.
 
-### Link an email
+## Link an email
 
-While signed in, use `linkAccount` for both steps:
+A signed-in user can add an email address to their account with `linkAccount`, in the same two steps:
 
 ```ts
-const result = await client.linkAccount('email', { email: 'you@example.com' })
-await client.linkAccount('email', {
+const result = await authClient.linkAccount('email', { email: 'you@example.com' })
+await authClient.linkAccount('email', {
   challengeId: result.challengeId,
   code: '123456',
 })
 ```
 
-The challenge belongs to the signed-in user. Linking does not replace their session. An email already owned by another user cannot be linked. Use `unlinkAccount('email')` to remove it; Gau prevents removing the last account.
+The challenge belongs to the user who started it, and linking keeps their current session. An email that belongs to another user can't be linked. `unlinkAccount('email')` removes it, unless it is the user's only way to sign in.
 
-Email sign-in follows `autoLink`: by default, a verified email can sign in to an existing user with that primary email. With `autoLink: false`, that user must sign in another way and link their email first. This means enabling email sign-in also makes mailbox access a way to access existing accounts.
+Email sign-in follows `linking.byVerifiedEmail`. By default, signing in with an email that matches an existing user's verified email signs in to that user. This means anyone who can read that mailbox can sign in to the account. With `linking.byVerifiedEmail: false`, that user must sign in another way and link their email first. See [account linking](/guides/account-linking/).
 
-`allowDifferentEmails` and `linkOnly` work with email too. OAuth token hooks such as `onOAuthExchange` do not run for email.
+`linking.allowDifferentEmails` and `linkOnly` work with email too. OAuth token hooks such as `onOAuthExchange` don't run for email.
 
-### Email senders
+## Email content
 
-#### Resend
-
-`Resend({ apiKey })` uses the HTTP API. No extra package is needed.
-
-#### Cloudflare
-
-Use [Cloudflare Email Service](https://developers.cloudflare.com/email-service/) with its REST API:
+gau has a default template. Use `render` to change the subject, plain text and HTML without changing the sender:
 
 ```ts
-import { Cloudflare } from '@rttnd/gau/email/cloudflare'
-
 Email({
   from: 'login@example.com',
-  send: Cloudflare({ accountId: env.CLOUDFLARE_ACCOUNT_ID, apiToken: env.CLOUDFLARE_API_TOKEN }),
-})
-```
-
-In a Worker, you can pass an email sending binding instead: `Cloudflare({ binding: env.EMAIL })`.
-
-Cloudflare currently requires Workers Paid and a domain using Cloudflare DNS for sending to arbitrary recipients. Check its docs for current availability and pricing.
-
-#### SMTP and self-hosted email
-
-Install the optional SMTP dependency:
-
-```sh
-bun add nodemailer
-```
-
-```ts
-import { SMTP } from '@rttnd/gau/email/smtp'
-
-Email({
-  from: 'login@example.com',
-  send: SMTP({
-    host: 'mail.example.com',
-    port: 465,
-    secure: true,
-    auth: { user: env.SMTP_USER, pass: env.SMTP_PASSWORD },
+  send: Resend({ apiKey: process.env.RESEND_TOKEN! }),
+  mode: 'code',
+  render: ({ code }) => ({
+    subject: 'Your sign-in code',
+    text: `Your code is ${code}. It expires in 10 minutes.`,
+    html: `<p>Your code is <strong>${code}</strong>. It expires in 10 minutes.</p>`,
   }),
 })
 ```
 
-SMTP runs on Node and Bun. It works with self-hosted servers and services such as Amazon Simple Email Service (SES), using that service's SMTP credentials. Use an HTTP sender in Workers.
+`render` receives `email`, `code` (unless the mode is `'link'`), `url` (when the email has a link), `expiresAt` as a `Date`, and `purpose`: `'signin'` or `'link'`. Escape any user-provided values you put in the HTML. Don't log codes or links in `render` or in your sender.
 
-#### Custom sender
+## Custom sender
 
-`send` receives `{ from, to, subject, text, html }`. Resolve when your email service accepts the message, and throw if it fails. Keep credentials and senders on the server.
+`send` receives `{ from, to, subject, text, html }`. Resolve when your email service accepts the message, and throw if it doesn't; gau then cancels that challenge and the request fails with `EMAIL_SEND_FAILED`. Keep senders and their credentials on the server.
 
 ```ts
 Email({
@@ -166,45 +237,20 @@ Email({
 })
 ```
 
-### Email content
+## Options
 
-Gau includes a default template. Use `render` to change the subject, plain text, and HTML without changing your sender:
+- `from` (required): the sender address, such as `'My App <login@example.com>'`.
+- `send` (required): the sender.
+- `mode`: `'code'` (default), `'link'` or `'both'`.
+- `expiresIn`: how long a code or link is valid, in seconds. The default is `600`.
+- `maxAttempts`: how many codes a user can try for one email. The default is `5`.
+- `render`: [custom email content](#email-content).
+- `linkOnly`: set to `true` to allow email only for linking to a signed-in user.
+- `rateLimit`: sending limits, kept in [verification storage](/adapters/drizzle/#verification-storage) and shared by all your server instances:
+  - `resendAfter`: seconds before the same address can get another email. The default is `60`.
+  - `perAddress`: emails per address per hour. The default is `5`.
+  - `perIp`: emails per client address per hour. The default is `20`. It only applies with `getClientAddress`. IPv6 addresses in the same `/64` network count as one.
+  - `total`: emails per hour for the whole app. There is no limit by default. Set it to cap what you spend on email, or when you can't get the client's address.
+  - `getClientAddress`: a function that returns the client's IP address from the request, or `null`. See [step 3](#set-up).
 
-```ts
-Email({
-  from: 'login@example.com',
-  send: Resend({ apiKey: env.RESEND_TOKEN }),
-  mode: 'code',
-  render: ({ code }) => ({
-    subject: 'Your sign-in code',
-    text: `Your code is ${code}. It expires in 10 minutes.`,
-    html: `<p>Your code is <strong>${code}</strong>. It expires in 10 minutes.</p>`,
-  }),
-})
-```
-
-The callback also receives `email`, `url`, `expiresAt` as a `Date`, and `purpose` (`'signin'` or `'link'`). `code` and `url` depend on the mode. Escape any user-provided values you include in HTML.
-
-### Limits
-
-`expiresIn` sets the lifetime in seconds, and `maxAttempts` sets how many code guesses a challenge allows. Their defaults are `600` and `5`.
-
-Sending limits use the verification store and are shared across server instances:
-
-```ts
-Email({
-  from: 'login@example.com',
-  send: Resend({ apiKey: env.RESEND_TOKEN }),
-  rateLimit: {
-    resendAfter: 60,
-    perAddress: 5,
-    perIp: 20,
-    total: 100,
-    getClientAddress: request => getTrustedClientAddress(request),
-  },
-})
-```
-
-These are the defaults: a 60-second resend delay, 5 sends per address per hour, 20 per IP, and 100 total. Supply `getClientAddress` from your trusted server runtime to enable the IP limit. Gau does not trust forwarded headers automatically. Adjust the total for your app's traffic. All limits must be positive integers.
-
-Email addresses are trimmed and lowercased. Gau does not remove dots or `+` tags. Codes and link tokens are stored as keyed hashes; do not log them in your sender or template callback.
+All numbers must be positive whole numbers.

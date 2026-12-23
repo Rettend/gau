@@ -1,147 +1,179 @@
 ---
 title: Xbox / Minecraft tokens
-description: Capture Microsoft tokens, exchange for Xbox and Minecraft tokens, and gate linking by entitlement.
+description: Capture Microsoft tokens, exchange them for Xbox and Minecraft tokens, and allow linking only for Minecraft owners.
 ---
 
-import Aside from 'starlight-plugin-icons/components/Aside.astro'
+import { Aside } from '@/components'
 
 This guide shows how to:
 
-- Request Microsoft scopes that allow Xbox sign-in
-- Capture the Microsoft tokens at callback
-- Exchange them for Xbox Live (XBL), XSTS, then Minecraft tokens
-- Optionally gate linking on ownership (entitlements)
+- Request the Microsoft scope that allows Xbox sign-in.
+- Read the Microsoft tokens when the provider returns.
+- Exchange them for Xbox Live (XBL), XSTS and Minecraft tokens.
+- Allow linking only for users who own Minecraft.
 
-You will need a Microsoft Entra ID app with `XboxLive.signin` permission.
+You need a Microsoft Entra ID app registration that allows personal Microsoft accounts and has the `XboxLive.signin` permission.
 
-### Auth config
+## Configure the provider
 
-Define a Microsoft `profile` with `XboxLive.signin` (and `offline_access` if you want refresh tokens).
-Profiles let you choose scopes safely from the client by name.
-Optionally, keep regular Microsoft auth (`User.Read`) in a separate profile.
+Add a second Microsoft provider with its own ID that requests `openid`, `profile` and `XboxLive.signin`, and `offline_access` if you want a refresh token. Keep the regular Microsoft provider for sign-in.
 
-```ts title="auth.ts"
-import { createAuth, json } from '@rttnd/gau/core'
+```ts title="src/lib/server/auth.ts"
+import { createAuth } from '@rttnd/gau'
 import { Microsoft } from '@rttnd/gau/oauth'
 
 export const auth = createAuth({
+  // adapter and jwt
   providers: [
     Microsoft({
       clientId: process.env.MICROSOFT_CLIENT_ID!,
       clientSecret: process.env.MICROSOFT_CLIENT_SECRET!,
-    })
+    }),
+    Microsoft({
+      id: 'xbox',
+      clientId: process.env.MICROSOFT_CLIENT_ID!,
+      clientSecret: process.env.MICROSOFT_CLIENT_SECRET!,
+      tenant: 'consumers',
+      scopes: ['openid', 'profile', 'XboxLive.signin', 'offline_access'],
+      linkOnly: true,
+    }),
   ],
-  profiles: {
-    microsoft: {
-      xbox: { scopes: ['XboxLive.signin', 'offline_access'], linkOnly: true },
-      graph: { scopes: ['User.Read'] },
-    },
-  },
-  onOAuthExchange: async (ctx) => {
-    // Example: perform the full chain here and return tokens to the client
-    const msAccess = ctx.tokens.accessToken()
-    const xbl = await xblAuthenticate(msAccess)
-    const xsts = await xstsAuthorize(xbl.Token)
-    const mc = await minecraftLogin(xsts.Token, xsts.DisplayClaims?.xui?.[0]?.uhs)
-
-    return { handled: true, response: json({
-      microsoft: { access: msAccess },
-      xbl,
-      xsts,
-      minecraft: mc,
-    }) }
-  },
 })
 ```
 
-<Aside type="tip" icon="i-ph:lightbulb-bold">Mark the `xbox` profile as `linkOnly: true` to ensure users can only link it to an existing account and not sign in directly with Microsoft using that profile.</Aside>
+`linkOnly: true` means users can only link `xbox` to an account they are signed in to. Starting a sign-in with it fails with `LINK_ONLY_PROVIDER`. `tenant: 'consumers'` sends the user to the personal account sign-in, which Xbox accounts use. gau reads the user from the ID token, so keep `openid` and `profile` in the scopes.
 
-<Aside type="note">When you short-circuit with `onOAuthExchange`, gau clears temporary cookies (CSRF/PKCE/callbackUri) and returns your custom response.</Aside>
+The `xbox` provider stores its own account, so a user who signs in with a work Microsoft account can link a personal Xbox account. Register its callback URL, `/api/auth/callback/xbox` on your app's origin, in the app registration as well.
 
-### Server helpers (example)
+## Exchange the tokens
 
-These minimal helpers demonstrate the HTTP calls. You can inline them, move to a module, or adapt to your runtime.
+These helpers make the HTTP calls for each step. Put them in a server module.
 
-```ts title="server/xbox.ts"
+```ts title="src/lib/server/xbox.ts"
 const XBL_AUTH = 'https://user.auth.xboxlive.com/user/authenticate'
 const XSTS_AUTH = 'https://xsts.auth.xboxlive.com/xsts/authorize'
 const MC_LOGIN = 'https://api.minecraftservices.com/authentication/login_with_xbox'
 const MC_ENTITLEMENTS = 'https://api.minecraftservices.com/entitlements/license'
 const MC_PROFILE = 'https://api.minecraftservices.com/minecraft/profile'
 
-export async function xblAuthenticate(msAccess: string) {
-  const body = {
-    Properties: { AuthMethod: 'RPS', SiteName: 'user.auth.xboxlive.com', RpsTicket: `d=${msAccess}` },
-    RelyingParty: 'http://auth.xboxlive.com',
-    TokenType: 'JWT',
-  }
-  const res = await fetch(XBL_AUTH, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-  if (!res.ok) throw new Error('XBL auth failed')
-  return res.json()
+async function postJson(url: string, body: unknown) {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(body),
+  })
+  if (!response.ok)
+    throw new Error(`${url} returned ${response.status}`)
+  return response.json()
 }
 
-export async function xstsAuthorize(xblToken: string) {
-  const body = {
+async function getJson(url: string, accessToken: string) {
+  const response = await fetch(url, { headers: { Authorization: `Bearer ${accessToken}` } })
+  if (!response.ok)
+    throw new Error(`${url} returned ${response.status}`)
+  return response.json()
+}
+
+export function xblAuthenticate(microsoftAccessToken: string) {
+  return postJson(XBL_AUTH, {
+    Properties: { AuthMethod: 'RPS', SiteName: 'user.auth.xboxlive.com', RpsTicket: `d=${microsoftAccessToken}` },
+    RelyingParty: 'http://auth.xboxlive.com',
+    TokenType: 'JWT',
+  })
+}
+
+export function xstsAuthorize(xblToken: string) {
+  return postJson(XSTS_AUTH, {
     Properties: { SandboxId: 'RETAIL', UserTokens: [xblToken] },
     RelyingParty: 'rp://api.minecraftservices.com/',
     TokenType: 'JWT',
-  }
-  const res = await fetch(XSTS_AUTH, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-  if (!res.ok) throw new Error('XSTS auth failed')
-  return res.json()
+  })
 }
 
-export async function minecraftLogin(xstsToken: string, uhs?: string) {
-  const body = { identityToken: `XBL3.0 x=${uhs};${xstsToken}` }
-  const res = await fetch(MC_LOGIN, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-  if (!res.ok) throw new Error('MC login failed')
-  return res.json()
+export function minecraftLogin(xstsToken: string, userHash: string) {
+  return postJson(MC_LOGIN, { identityToken: `XBL3.0 x=${userHash};${xstsToken}` })
 }
 
-export async function minecraftEntitlements(mcAccess: string) {
-  const url = `${MC_ENTITLEMENTS}`
-  const res = await fetch(url, { headers: { Authorization: `Bearer ${mcAccess}` } })
-  if (!res.ok) throw new Error('MC entitlements failed')
-  return res.json()
+export function minecraftEntitlements(minecraftAccessToken: string) {
+  return getJson(MC_ENTITLEMENTS, minecraftAccessToken)
 }
 
-export async function minecraftProfile(mcAccess: string) {
-  const res = await fetch(MC_PROFILE, { headers: { Authorization: `Bearer ${mcAccess}` } })
-  if (!res.ok) throw new Error('MC profile failed')
-  return res.json()
+export function minecraftProfile(minecraftAccessToken: string) {
+  return getJson(MC_PROFILE, minecraftAccessToken)
+}
+
+export async function minecraftLoginFromMicrosoft(microsoftAccessToken: string) {
+  const xbl = await xblAuthenticate(microsoftAccessToken)
+  const xsts = await xstsAuthorize(xbl.Token)
+  return minecraftLogin(xsts.Token, xsts.DisplayClaims.xui[0].uhs)
 }
 ```
 
-### Gate linking by ownership
+## Allow linking only for Minecraft owners
 
-If you prefer to keep gau's default linking/session behavior, move the ownership check into `onBeforeLinkAccount`.
+Check ownership in the [`onBeforeLinkAccount`](/guides/hooks/#onbeforelinkaccount) hook. gau then links the account and stores the Microsoft tokens as usual.
 
-```ts title="auth.ts"
+```ts title="src/lib/server/auth.ts"
+import { createAuth } from '@rttnd/gau'
+import { minecraftEntitlements, minecraftLoginFromMicrosoft } from './xbox'
+
 export const auth = createAuth({
-  // ...
-  onBeforeLinkAccount: async ({ tokens }) => {
-    const msAccess = tokens.accessToken()
-    const xbl = await xblAuthenticate(msAccess)
-    const xsts = await xstsAuthorize(xbl.Token)
-    const mc = await minecraftLogin(xsts.Token, xsts.DisplayClaims?.xui?.[0]?.uhs)
+  // adapter, jwt and providers
+  hooks: {
+    async onBeforeLinkAccount(context) {
+      if (context.method !== 'oauth' || context.providerId !== 'xbox' || !context.tokens.accessToken)
+        return
 
-    // Example: require at least one entitlement
-    const ent = await minecraftEntitlements(mc.access_token)
-    const owns = Array.isArray(ent.items) && ent.items.length > 0
-    if (!owns)
-      return { allow: false, response: json({ error: 'No Minecraft entitlement' }, { status: 403 }) }
-
-    return { allow: true }
+      const minecraft = await minecraftLoginFromMicrosoft(context.tokens.accessToken)
+      const entitlements = await minecraftEntitlements(minecraft.access_token)
+      if (!Array.isArray(entitlements.items) || entitlements.items.length === 0)
+        return { allow: false, response: Response.json({ error: 'This Microsoft account doesn\'t own Minecraft.' }, { status: 403 }) }
+    },
   },
 })
 ```
 
-### Client side
+When the hook returns `{ allow: false }`, the link fails with `LINKING_NOT_ALLOWED`. gau sends your `response` only for browser navigations. If one of the requests throws, the link fails with `AUTH_HOOK_FAILED`.
 
-- For desktop/mobile redirects with different hosts, gau uses token-based return and ships a small HTML auto-close page.
-- For Tauri, set `redirectTo` to a custom scheme, e.g. `gau://oauth/callback`, and use the runtime helpers.
+The hook checks `providerId`, so regular Microsoft links skip the exchange.
 
-#### Selecting the Xbox profile
+Later, get a fresh Xbox-scoped access token on the server with `auth.getAccessToken(userId, 'xbox')`. See [Refresh tokens](/guides/refresh-tokens/).
 
-- Client: `auth.signIn('microsoft', { profile: 'xbox' })`
-- URL: `GET /api/auth/login/microsoft?profile=xbox`
+## Handle the exchange yourself
+
+To send your own response instead of letting gau link the account, use [`onOAuthExchange`](/guides/hooks/#onoauthexchange) and return `{ handled: true, response }`. gau then doesn't link the account, store tokens or change the session.
+
+```ts title="src/lib/server/auth.ts"
+import { createAuth } from '@rttnd/gau'
+import { minecraftLoginFromMicrosoft, minecraftProfile } from './xbox'
+
+export const auth = createAuth({
+  // adapter, jwt and providers
+  hooks: {
+    async onOAuthExchange({ providerId, tokens }) {
+      if (providerId !== 'xbox' || !tokens.accessToken)
+        return
+
+      const minecraft = await minecraftLoginFromMicrosoft(tokens.accessToken)
+      const profile = await minecraftProfile(minecraft.access_token)
+      return { handled: true, response: Response.json({ name: profile.name, id: profile.id }) }
+    },
+  },
+})
+```
+
+<Aside type="caution">
+  Keep Microsoft, Xbox and Minecraft tokens on the server. Return only what the browser needs.
+</Aside>
+
+## Start the link from the client
+
+Call `linkAccount` from a signed-in session:
+
+```ts
+auth.linkAccount('xbox')
+```
+
+This calls `GET /api/auth/link/xbox`.
+
+In a Tauri app, the client returns to your deep-link scheme. Set `scheme` on the client and add the scheme to [`redirectSchemes`](/guides/configuration/#redirectschemes) on the server. See [Tauri](/runtimes/tauri/).

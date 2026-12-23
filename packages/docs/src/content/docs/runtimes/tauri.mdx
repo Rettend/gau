@@ -1,212 +1,105 @@
 ---
 title: Tauri
-description: How to integrate gau with Tauri for desktop and mobile applications.
+description: Sign in to a hosted gau server from a Tauri desktop or mobile app.
 ---
 
-import { Steps, Tabs, TabItem } from '@astrojs/starlight/components'
+import { Steps, Tabs, TabItem } from '@/components'
 
-`gau` has first-class Tauri support. This guide explains how to build desktop and mobile apps with OAuth, and shows how to set up deep linking to handle OAuth redirects.
+A Tauri app ships a static frontend, so it signs in against a gau server you host, such as your web app's backend. Sign-in works like this:
 
-This guide assumes you have already completed the setup for your web framework (e.g., [SvelteKit](/integrations/sveltekit/)).
+1. The app opens the sign-in page in the system browser.
+2. After the provider, the server sends the browser to your app's deep link, such as `myapp://oauth/callback?code=...`.
+3. The app exchanges the one-time code, together with a PKCE secret only it knows, for a session token. It keeps the token in local storage and sends it as a bearer token.
 
-For ChatGPT plan use without a hosted auth backend, follow the [ChatGPT Tauri setup](/providers/chatgpt/#tauri-desktop-apps) instead. It uses the native `tauri-plugin-gau` plugin.
+This guide assumes the server is already set up with a [framework integration](/integrations/), such as [SvelteKit](/integrations/sveltekit/). It uses `myapp` as the deep-link scheme; pick one that is unique to your app.
 
-<br />
+For ChatGPT plan access in a desktop app without a gau server, use the [ChatGPT plugin](/providers/chatgpt/#tauri-desktop-apps) instead.
 
 <Steps>
 
-1. ##### Initialize Tauri
+1. ##### Add Tauri and its plugins
 
-   Initialize Tauri in your project. This will create a `src-tauri` directory.
+   Install Tauri and initialize it in your project, which creates `src-tauri`:
 
     <Tabs syncKey="pkg">
       <TabItem label="npm">
         ```sh
+        npm i -D @tauri-apps/cli
         npx tauri init
         ```
       </TabItem>
       <TabItem label="pnpm">
         ```sh
+        pnpm add -D @tauri-apps/cli
         pnpm tauri init
         ```
       </TabItem>
       <TabItem label="yarn">
         ```sh
+        yarn add -D @tauri-apps/cli
         yarn tauri init
         ```
       </TabItem>
       <TabItem label="bun">
         ```sh
+        bun add -D @tauri-apps/cli
         bun tauri init
         ```
       </TabItem>
       <TabItem label="ni">
         ```sh
-        nlx tauri init
-        ```
-      </TabItem>
-    </Tabs>
-
-    Make sure you have these installed:
-
-    <Tabs syncKey="pkg">
-      <TabItem label="npm">
-        ```sh
-        npm i @tauri-apps/api
-        npm i -D @tauri-apps/cli
-        ```
-      </TabItem>
-      <TabItem label="pnpm">
-        ```sh
-        pnpm add @tauri-apps/api
-        pnpm add -D @tauri-apps/cli
-        ```
-      </TabItem>
-      <TabItem label="yarn">
-        ```sh
-        yarn add @tauri-apps/api
-        yarn add -D @tauri-apps/cli
-        ```
-      </TabItem>
-      <TabItem label="bun">
-        ```sh
-        bun add @tauri-apps/api
-        bun add -D @tauri-apps/cli
-        ```
-      </TabItem>
-      <TabItem label="ni">
-        ```sh
-        ni @tauri-apps/api
         ni -D @tauri-apps/cli
+        nlx --local tauri init
         ```
       </TabItem>
     </Tabs>
 
-    Also set up the `build` config in `tauri.conf.json`, and follow other Tauri setup steps specific to your frontend framework.
+   Add the [Opener](https://v2.tauri.app/plugin/opener) and [Deep Linking](https://v2.tauri.app/plugin/deep-linking) plugins to the Rust side. gau includes their JavaScript side, so it needs no npm packages for them:
 
-2. ##### Install Tauri Plugins
+   ```sh
+   cd src-tauri
+   cargo add tauri-plugin-opener@2 tauri-plugin-deep-link@2
+   ```
 
-    `gau` requires the following plugins:
+   Then follow Tauri's setup for your frontend framework, including the `build` settings in `tauri.conf.json`.
 
-    - [Single Instance](https://v2.tauri.app/plugin/single-instance) (recommended on desktop)
-    - [Opener](https://v2.tauri.app/plugin/opener)
-    - [Deep Link](https://v2.tauri.app/plugin/deep-linking)
+   On desktop, also add the [Single Instance](https://v2.tauri.app/plugin/single-instance) plugin with its `deep-link` feature. Without it, a deep link starts a second copy of the app instead of reaching the one waiting for the sign-in.
 
-    <Tabs syncKey="pkg">
-      <TabItem label="npm">
-        ```sh
-        npm run tauri add opener
-        npm run tauri add deep-link
-        ```
-      </TabItem>
-      <TabItem label="pnpm">
-        ```sh
-        pnpm tauri add opener
-        pnpm tauri add deep-link
-        ```
-      </TabItem>
-      <TabItem label="yarn">
-        ```sh
-        yarn run tauri add opener
-        yarn run tauri add deep-link
-        ```
-      </TabItem>
-      <TabItem label="bun">
-        ```sh
-        bun tauri add opener
-        bun tauri add deep-link
-        ```
-      </TabItem>
-      <TabItem label="ni">
-        ```sh
-        nlx tauri add opener
-        nlx tauri add deep-link
-        ```
-      </TabItem>
-    </Tabs>
+   ```toml title="src-tauri/Cargo.toml"
+   [target."cfg(any(target_os = \"macos\", windows, target_os = \"linux\"))".dependencies]
+   tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
+   ```
 
-    And add the `single-instance` plugin to your `src-tauri/Cargo.toml`.
+2. ##### Register the deep-link scheme
 
-    ```toml title="src-tauri/Cargo.toml" ins={4,5}
-    [dependencies]
-    # ...
-
-    [target."cfg(any(target_os = \"macos\", windows, target_os = \"linux\"))".dependencies]
-    tauri-plugin-single-instance = { version = "2.0.0", features = [ "deep-link" ] }
-    ```
-
-3. ##### Configure Deep Linking
-
-   To handle OAuth callbacks, you need to configure a custom URL scheme. After the auth flow is done, the browser will open your app again with the URL you set (`gau://...`).
-   
-   In `src-tauri/tauri.conf.json`, add the `deep-link` plugin and define a scheme. **Set this to something unique to your app.**
-
-   ```json title="src-tauri/tauri.conf.json" ins={3-11}
+   ```json title="src-tauri/tauri.conf.json"
    {
-     // ...
      "plugins": {
        "deep-link": {
          "desktop": {
-           "schemes": [
-             "gau"
-           ]
-         }
+           "schemes": ["myapp"]
+         },
+         "mobile": [
+           { "scheme": ["myapp"] }
+         ]
        }
      }
    }
    ```
 
-   You need to configure `gau` to use this scheme:
+   Leave out `mobile` if you only build for desktop. On Windows and Linux, the scheme is registered when the app is installed; the code in step 4 also registers it in debug builds. On macOS, deep links only reach a bundled app, so test sign-in with `tauri build`.
 
-    <Tabs syncKey="framework">
-      <TabItem label="SvelteKit">
-        ```svelte title="src/routes/+layout.svelte" del={7} ins={8}
-        <script lang="ts">
-          import AuthProvider from '@rttnd/gau/client/svelte/AuthProvider.svelte'
+3. ##### Allow the permissions
 
-          const { children } = $props()
-        </script>
-
-        <AuthProvider>
-        <AuthProvider scheme="gau">
-          {@render children()}
-        </AuthProvider>
-        ```
-      </TabItem>
-      <TabItem label="Solid 2">
-        ```tsx title="src/app.tsx" del={5} ins={6}
-        import { AuthProvider } from '@rttnd/gau/client/solid2'
-
-        export default function App() {
-          return (
-            <AuthProvider>
-            <AuthProvider scheme="gau">
-              ...
-            </AuthProvider>
-          )
-        }
-        ```
-      </TabItem>
-      <TabItem label="Vanilla">
-        ```ts title="src/auth/client.ts" ins={5,6}
-        import process from 'node:process'
-        import { createAuthClient } from '@rttnd/gau/client/vanilla'
-
-        export const authClient = createAuthClient({
-          baseUrl: process.env.AUTH_BASE_URL, // http://localhost:3000/api/auth in dev
-          scheme: 'gau',
-        })
-        ```
-      </TabItem>
-    </Tabs>
-
-    Add required permissions to your Tauri capabilities:
+   gau reads deep links with the Deep Linking plugin and opens URLs with the Opener plugin, so the app's capabilities need these permissions:
 
     <Tabs syncKey="capabilities">
       <TabItem label="Desktop (default.json)">
-        ```json title="src-tauri/capabilities/default.json" ins={5}
+        ```json title="src-tauri/capabilities/default.json"
         {
-          // ...
+          "$schema": "../gen/schemas/desktop-schema.json",
+          "identifier": "default",
+          "windows": ["main"],
           "permissions": [
             "core:default",
             "core:event:default",
@@ -221,89 +114,68 @@ For ChatGPT plan use without a hosted auth backend, follow the [ChatGPT Tauri se
         {
           "$schema": "../gen/schemas/mobile-schema.json",
           "identifier": "mobile-capability",
-          "windows": [
-            "main"
-          ],
-          "platforms": [
-            "iOS",
-            "android"
-          ],
+          "windows": ["main"],
+          "platforms": ["iOS", "android"],
           "permissions": [
             "core:event:default",
             "deep-link:default",
-            "opener:default",
-            {
-              "identifier": "opener:allow-open-url",
-              "allow": [
-                {
-                  "url": "*"
-                }
-              ]
-            }
+            "opener:default"
           ]
         }
         ```
       </TabItem>
     </Tabs>
 
-4. ##### Set up Rust App Backend
+4. ##### Register the plugins
 
-    Here is a working `src-tauri/src/lib.rs` to initialize the deep link plugin and listen for incoming URLs. The listener forwards the URL to the frontend via an event.
+   gau reads deep links from the Deep Linking plugin, including the one that started the app, so `src-tauri/src/lib.rs` only needs the plugins:
 
-    ```rust title="src-tauri/src/lib.rs"
-    use tauri::{Manager, Emitter};
-    use tauri_plugin_deep_link::DeepLinkExt;
+   ```rust title="src-tauri/src/lib.rs"
+   #[cfg_attr(mobile, tauri::mobile_entry_point)]
+   pub fn run() {
+       let mut builder = tauri::Builder::default();
 
-    #[cfg_attr(mobile, tauri::mobile_entry_point)]
-    pub fn run() {
-        let mut builder = tauri::Builder::default();
+       #[cfg(desktop)]
+       {
+           use tauri::Manager;
 
-        #[cfg(desktop)]
-        {
-            builder = builder.plugin(tauri_plugin_single_instance::init(
-                |app, _argv, _cwd| {
-                    if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.unminimize();
-                        let _ = window.set_focus();
-                    }
-                },
-            ));
-        }
+           // Focus the running app when a deep link starts a second copy.
+           builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+               if let Some(window) = app.get_webview_window("main") {
+                   let _ = window.unminimize();
+                   let _ = window.set_focus();
+               }
+           }));
+       }
 
-        builder
-            .plugin(tauri_plugin_deep_link::init())
-            .plugin(tauri_plugin_opener::init())
-            .setup(|app| {
-                #[cfg(any(windows, target_os = "linux"))]
-                #[cfg(debug_assertions)]
-                {
-                    use tauri_plugin_deep_link::DeepLinkExt;
-                    let _ = app.deep_link().register_all();
-                }
+       builder
+           .plugin(tauri_plugin_deep_link::init())
+           .plugin(tauri_plugin_opener::init())
+           .setup(|_app| {
+               // Register the scheme while developing on Windows and Linux.
+               #[cfg(all(debug_assertions, any(windows, target_os = "linux")))]
+               {
+                   use tauri_plugin_deep_link::DeepLinkExt;
+                   let _ = _app.deep_link().register_all();
+               }
+               Ok(())
+           })
+           .run(tauri::generate_context!())
+           .expect("error while running tauri application");
+   }
+   ```
 
-                let handle = app.handle().clone();
-                let handle_for_closure = handle.clone();
-                handle.deep_link().on_open_url(move |event| {
-                    if let Some(window) = handle_for_closure.get_webview_window("main") {
-                        if let Some(url) = event.urls().first() {
-                            let _ = window.emit("deep-link", url.to_string());
-                        }
-                    }
-                });
-                Ok(())
-            })
-            .run(tauri::generate_context!())
-            .expect("error while running tauri application");
-    }
-    ```
+   Register the single-instance plugin first, as shown.
 
-5. ##### Configure the Frontend
+5. ##### Configure the client
 
-   The frontend needs to be configured to build as a static single-page app for Tauri, listen for the deep link event, and handle the sign-in flow. If you are building a full-stack app, you can still host your backend, and the Tauri app will communicate with it as well.
+   Pass your scheme as `scheme` and the full URL of your hosted auth routes as `baseUrl`. There is no default scheme. OAuth sign-in and linking require `scheme` or an absolute `redirectTo`. A relative `baseUrl` such as `/api/auth` doesn't work, because the frontend isn't served by your server.
+
+   In Tauri, the client defaults to `strategy: 'token'`. Keep that setting for the deep-link bridge. The default token store is `localStorage`.
 
     <Tabs syncKey="framework">
       <TabItem label="SvelteKit">
-        First, update `svelte.config.js` to use `@sveltejs/adapter-static` when building for Tauri.
+        Build a static app for Tauri and turn off server rendering:
 
         ```js title="svelte.config.js"
         import process from 'node:process'
@@ -314,136 +186,33 @@ For ChatGPT plan use without a hosted auth backend, follow the [ChatGPT Tauri se
         const isTauri = !!process.env.TAURI_ENV_PLATFORM
 
         /** @type {import('@sveltejs/kit').Config} */
-        const config = {
+        export default {
           preprocess: vitePreprocess(),
           kit: {
-            adapter: isTauri
-              ? Static({ fallback: 'index.html' })
-              : Auto(),
+            adapter: isTauri ? Static({ fallback: 'index.html' }) : Auto(),
           },
         }
-
-        export default config
         ```
-
-        Configure Vite for Tauri. On mobile, Tauri v2 sets `TAURI_DEV_HOST` to the host it exposes to the device and tunnels traffic. Use it for `server.host` and HMR; on desktop you can use the usual local ports.
-
-        <Tabs syncKey="tauriTarget">
-          <TabItem label="Desktop">
-            ```ts title="vite.config.ts"
-            import process from 'node:process'
-            import { sveltekit } from '@sveltejs/kit/vite'
-            import { defineConfig } from 'vite'
-
-            const isTauri = !!process.env.TAURI_ENV_PLATFORM
-
-            export default defineConfig({
-              plugins: [sveltekit()],
-              server: {
-                port: isTauri ? 4173 : 5173,
-                strictPort: true,
-              },
-            })
-            ```
-          </TabItem>
-          <TabItem label="Android">
-            ```ts title="vite.config.ts"
-            import process from 'node:process'
-            import { sveltekit } from '@sveltejs/kit/vite'
-            import { defineConfig } from 'vite'
-
-            const host = process.env.TAURI_DEV_HOST
-            const isTauri = !!process.env.TAURI_ENV_PLATFORM
-            const devPort = 1420
-            const hmrPort = 1430
-
-            export default defineConfig({
-              plugins: [sveltekit()],
-              clearScreen: false,
-              server: {
-                port: isTauri ? devPort : 5173,
-                strictPort: true,
-                host: host || false,
-                hmr: host
-                  ? {
-                      protocol: 'ws',
-                      host,
-                      port: hmrPort,
-                    }
-                  : undefined,
-              },
-            })
-            ```
-          </TabItem>
-        </Tabs>
-
-        Your Tauri development URL in `tauri.conf.json` should match this port (e.g., `http://localhost:4173`).
-
-        Create a root layout that disables SSR, as Tauri apps are client-side rendered.
 
         ```ts title="src/routes/+layout.ts"
         export const ssr = false
         ```
 
-        The `@rttnd/gau/client/svelte` package automatically handles the Tauri-specific logic.
-        Remember that your Tauri app is a static frontend and needs to communicate with your deployed backend.
-
-        Use envs to set the `baseUrl` for development (`http://localhost:5173/api/auth`) and production.
-
-        ```svelte title="src/routes/+layout.svelte" ins={8}
-        <script lang='ts'>
+        ```svelte title="src/routes/+layout.svelte"
+        <script lang="ts">
           import { PUBLIC_API_URL } from '$env/static/public'
           import AuthProvider from '@rttnd/gau/client/svelte/AuthProvider.svelte'
 
           const { children } = $props()
         </script>
 
-        <AuthProvider scheme="gau" baseUrl={PUBLIC_API_URL}>
+        <AuthProvider baseUrl={PUBLIC_API_URL} scheme="myapp">
           {@render children()}
         </AuthProvider>
         ```
-
-        Finally, you can use the `useAuth` hook in your components. The `signIn` method will automatically open the browser for the OAuth flow, and the app will receive the auth code via the deep link and exchange it for a session token.
-
-        ```svelte title="src/routes/+page.svelte"
-        <script>
-          import { useAuth } from '@rttnd/gau/client/svelte'
-
-          const { auth } = useAuth()
-        </script>
-
-        {#if auth.session?.user}
-          <p>Welcome, {auth.session.user.name}!</p>
-          <button onclick={() => auth.signOut()}>Sign Out</button>
-        {:else}
-          <button onclick={() => auth.signIn('github')}>Sign in with GitHub</button>
-        {/if}
-        ```
       </TabItem>
-      <TabItem label="Vanilla">
-        The vanilla client ships with helpers tailored for Tauri. Listen for tokens delivered via the Tauri deep link bridge with `startTauriBridge`.
-
-        ```ts title="src/main.ts" ins={5-14}
-        import { createAuthClient } from '@rttnd/gau/client/vanilla'
-
-        const authClient = createAuthClient({
-          baseUrl: import.meta.env.VITE_API_URL,
-          scheme: 'gau',
-        })
-
-        await authClient.startTauriBridge()
-
-        document.getElementById('sign-in-github')?.addEventListener('click', async () => {
-          await authClient.signIn('github')
-        })
-
-        document.getElementById('sign-out')?.addEventListener('click', async () => {
-          await authClient.signOut()
-        })
-        ```
-      </TabItem>
-      <TabItem label="Solid 2">
-        Build the Tauri frontend without SSR or server functions.
+      <TabItem label="Solid">
+        Build the Tauri frontend without server rendering or server functions, and set `frontendDist` to `../dist/client` in `tauri.conf.json`:
 
         ```ts title="vite.config.ts"
         import solid from '@solidjs/vite-plugin'
@@ -454,45 +223,204 @@ For ChatGPT plan use without a hosted auth backend, follow the [ChatGPT Tauri se
         })
         ```
 
-        Set `frontendDist` to `../dist/client` in `tauri.conf.json`.
+        ```tsx title="src/app.tsx"
+        import { AuthProvider } from '@rttnd/gau/client/solid'
 
-        The Solid client handles the Tauri OAuth callback automatically.
-
-        ```tsx title="src/App.tsx"
-        import { AuthProvider } from '@rttnd/gau/client/solid2'
-
-        <AuthProvider
-          scheme="gau"
-          baseUrl={import.meta.env.VITE_API_URL}
-        >
-          {/* app */}
-        </AuthProvider>
+        export default function App() {
+          return (
+            <AuthProvider baseUrl={import.meta.env.VITE_API_URL} scheme="myapp">
+              {/* app */}
+            </AuthProvider>
+          )
+        }
         ```
 
-        To call remote server functions, enable `serverFunctions` and follow the [cross-origin setup](/integrations/solidstart#cross-origin-server-functions).
+        To call server functions on your server, enable `serverFunctions` and follow the [cross-origin setup](/integrations/solid/#cross-origin-server-functions).
+      </TabItem>
+      <TabItem label="Marko">
+        Build a static site with Marko Run's [static adapter](https://github.com/marko-js/run/blob/main/packages/adapters/static/README.md), and pass the same attributes to the `Auth` tag:
+
+        ```marko title="src/routes/+page.marko"
+        import GauAuth from "@rttnd/gau/client/marko/Auth.marko";
+
+        <GauAuth/auth baseUrl=import.meta.env.VITE_API_URL scheme="myapp"/>
+        ```
+      </TabItem>
+      <TabItem label="Astro">
+        Build a static site with Astro's default `output`. In a browser script, use the vanilla client, as in the Vanilla tab. In a Svelte or Solid island, pass `baseUrl` and `scheme` to `AuthProvider`. Astro exposes only variables that start with `PUBLIC_` to the browser, such as `import.meta.env.PUBLIC_API_URL`.
+      </TabItem>
+      <TabItem label="Vanilla">
+        Call `startTauriBridge()` once at startup so the client receives deep links:
+
+        ```ts title="src/main.ts"
+        import { createAuthClient } from '@rttnd/gau/client/vanilla'
+
+        export const authClient = createAuthClient({
+          baseUrl: import.meta.env.VITE_API_URL,
+          scheme: 'myapp',
+        })
+
+        await authClient.startTauriBridge()
+        await authClient.refreshSession()
+        ```
       </TabItem>
     </Tabs>
 
-6. ##### Configure the Backend
+   `AuthProvider` and Marko's `Auth` tag start the bridge and restore the stored session on mount, even when passed a signed-out server session.
 
-   When using Tauri, the request to your authentication backend might not have a standard `Origin` header. `gau`'s CSRF protection checks this header for `POST` requests. You should configure `trustHosts` in your `createAuth` options to allow requests from your Tauri app.
+   Run the Vite dev server on the port in `build.devUrl` in `tauri.conf.json`, for example `http://localhost:4173`, with `strictPort: true`.
 
-   ```ts title="src/lib/server/auth.ts" ins={5,6}
+6. ##### Configure the server
+
+   Allow the deep-link scheme as a redirect target, and trust the origins the Tauri webview sends:
+
+   ```ts title="src/lib/server/auth.ts"
    import { createAuth } from '@rttnd/gau'
 
    export const auth = createAuth({
-     // ... other options
-     trustHosts: ['tauri.localhost'],
-     cors: { allowedOrigins: 'trust' },
+     // ...
+     redirectSchemes: ['myapp:'],
+     trustedOrigins: ['tauri://localhost', 'http://tauri.localhost'],
    })
+   ```
+
+   - `redirectSchemes` lists schemes with a trailing colon. Without your scheme, the server rejects the redirect back to the app.
+   - The webview calls your server from its own origin: `tauri://localhost` on macOS, iOS and Linux, and `http://tauri.localhost` on Windows and Android. If you turned on Tauri's `useHttpsScheme`, add `https://tauri.localhost` too. A trusted origin gets CORS headers and passes the Origin check on POST requests. See [`trustedOrigins`](/guides/configuration/).
+   - The server needs the `auto` (default) or `token` session strategy.
+
+   Providers still redirect to the server's HTTP callback, such as `https://example.com/api/auth/callback/github`. Register that URL with the provider, not the app's deep link. This includes [Steam](/providers/steam/), which can't return to a custom scheme.
+
+</Steps>
+
+## Sign in and link accounts
+
+Use the client as in a web app:
+
+<Tabs syncKey="framework">
+  <TabItem label="SvelteKit">
+    ```svelte title="src/routes/+page.svelte"
+    <script lang="ts">
+      import { useAuth } from '@rttnd/gau/client/svelte'
+
+      const auth = useAuth()
+    </script>
+
+    {#if auth.session.user}
+      <p>Signed in as {auth.session.user.name}</p>
+      {#if auth.session.linkProviders?.includes('google')}
+        <button onclick={() => auth.linkAccount('google')}>Link Google</button>
+      {/if}
+      <button onclick={() => auth.signOut()}>Sign out</button>
+    {:else}
+      <button onclick={() => auth.signIn('github')}>Sign in with GitHub</button>
+    {/if}
+    ```
+  </TabItem>
+  <TabItem label="Solid">
+    ```tsx title="src/routes/index.tsx"
+    import { useAuth } from '@rttnd/gau/client/solid'
+    import { Show } from 'solid-js'
+
+    export default function Home() {
+      const auth = useAuth()
+
+      return (
+        <Show
+          when={auth.session().user}
+          fallback={<button onClick={() => auth.signIn('github')}>Sign in with GitHub</button>}
+        >
+          <p>Signed in as {auth.session().user?.name}</p>
+          <Show when={auth.session().linkProviders?.includes('google')}>
+            <button onClick={() => auth.linkAccount('google')}>Link Google</button>
+          </Show>
+          <button onClick={() => auth.signOut()}>Sign out</button>
+        </Show>
+      )
+    }
+    ```
+  </TabItem>
+  <TabItem label="Marko">
+    ```marko title="src/routes/+page.marko"
+    import GauAuth from "@rttnd/gau/client/marko/Auth.marko";
+
+    <GauAuth/auth baseUrl=import.meta.env.VITE_API_URL scheme="myapp"/>
+
+    <if=auth.session.user>
+      <p>Signed in as ${auth.session.user.name}</p>
+      <if=auth.session.linkProviders?.includes("google")>
+        <button onClick() { auth.linkAccount("google"); }>Link Google</button>
+      </if>
+      <button onClick() { auth.signOut(); }>Sign out</button>
+    </if>
+    <else>
+      <button onClick() { auth.signIn("github"); }>Sign in with GitHub</button>
+    </else>
+    ```
+  </TabItem>
+  <TabItem label="Astro">
+    In a browser script, use the vanilla client, as in the Vanilla tab. In a Svelte or Solid island, use the code from that tab.
+  </TabItem>
+  <TabItem label="Vanilla">
+    ```ts title="src/sign-in.ts"
+    import { authClient } from './main'
+
+    const button = document.querySelector<HTMLButtonElement>('#auth')!
+
+    function render() {
+      const { user } = authClient.session
+      button.textContent = user ? 'Sign out' : 'Sign in with GitHub'
+      button.onclick = () => user ? authClient.signOut() : authClient.signIn('github')
+    }
+
+    authClient.onSessionChange(render)
+    render()
     ```
 
-7. ##### Android Development Notes
+    Call `authClient.linkAccount('google')` the same way to link an account.
+  </TabItem>
+</Tabs>
 
-   See the [README](https://github.com/Rettend/gau/blob/main/packages/example-sveltekit-tauri-mobile/README.md).
+`signIn` returns the sign-in URL and opens it in the system browser. When the deep link arrives, the client exchanges the code and loads the session. Pass `{ navigate: false }` to `signIn` or `linkAccount` if your app opens the URL itself.
 
-</Steps> 
+`linkAccount` first asks the server for a one-time link URL with the session token, then opens that URL in the browser, so the token never appears in a URL. Linking keeps the current session. When the deep link reports the new account, the client reloads the session.
 
-Your application is now configured for desktop authentication with Tauri! When a user clicks a sign-in button, `gau` will open the system browser for the OAuth flow. After authorization, the provider redirects to a page that triggers the `gau://` deep link, sending an authorization code back to your Tauri app. The app then exchanges this code for a session token using PKCE, ensuring a secure handoff.
+For each `baseUrl`, the app handles one sign-in and one link at a time, and each must finish within 10 minutes. The client adds a random `state` to the deep link and only accepts a deep link that returns to the same scheme, host and path with that `state`. Other deep links are ignored and don't cancel the attempt. Handle errors starting the flow by catching the rejected `signIn` or `linkAccount` promise. The client reports callback failures, cancellations and listener errors through `sessionError`. Signing out clears pending attempts. A late callback can't replace a newer session.
 
-This setup allows you to deploy the app on the web and build a desktop app too, with the same codebase.
+To return to a different deep link, pass an absolute URL as `redirectTo`, such as `signIn('github', { redirectTo: 'myapp://settings' })`. Its scheme must be in `redirectSchemes`. A relative `redirectTo`, such as `/dashboard` on a provider shared with your web app, is ignored in Tauri, and the app returns to its default deep link.
+
+[Email sign-in](/providers/email/) works with codes only in Tauri. Use the `'code'` or `'both'` mode.
+
+Signing out removes the token from the app. It doesn't revoke the token on the server; to do that, call `signOut({ everywhere: true })` or use `auth.revokeSessions(userId)` on the server. See [session management](/guides/session-management/).
+
+## Mobile
+
+The setup above covers Android and iOS too: the `mobile` deep-link entry in step 2, the mobile capability in step 3, and `#[cfg_attr(mobile, tauri::mobile_entry_point)]` in step 4.
+
+During development, the app runs on a device or emulator, so `localhost` points at the device:
+
+- Tauri sets `TAURI_DEV_HOST` to an address the device can reach. Use it for the Vite server's `host` and for hot reload:
+
+  ```ts title="vite.config.ts"
+  import process from 'node:process'
+  import { defineConfig } from 'vite'
+
+  const host = process.env.TAURI_DEV_HOST
+
+  export default defineConfig({
+    plugins: [/* your framework's plugins */],
+    clearScreen: false,
+    server: {
+      port: 1420,
+      strictPort: true,
+      host: host || false,
+      hmr: host ? { protocol: 'ws', host, port: 1430 } : undefined,
+    },
+  })
+  ```
+
+- Point `baseUrl` at an address the device can reach, such as `http://192.168.0.7:1420/api/auth`, using the address Tauri prints when it starts. A relative URL doesn't work.
+- On Android, `adb reverse tcp:1420 tcp:1420` and `adb reverse tcp:1430 tcp:1430` forward the dev server ports to the device.
+- If the webview and the server have different origins in development, add the webview's full origin, including the port, to `trustedOrigins`. Outside development, the only plain HTTP origin gau accepts is `http://tauri.localhost`.
+- Some providers, such as Google, don't accept a plain HTTP IP address as a callback. Test those against a server on a real domain.
+
+For release builds, point `baseUrl` at your hosted server and sign the app as described in [Tauri's Android signing guide](https://v2.tauri.app/distribute/sign/android/). The [mobile example](https://github.com/Rettend/gau/tree/main/packages/example-sveltekit-tauri-mobile) has a complete Android setup.

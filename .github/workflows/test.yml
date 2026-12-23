@@ -28,14 +28,47 @@ jobs:
       - name: Check library and consumer types
         run: bun run check && bun run check:test
 
+      - name: Check ChatGPT bindings
+        run: bun run check:chatgpt
+
       - name: Lint
         run: bun run lint
 
       - name: Build library
         run: bun run build
 
+      - name: Check packed browser clients and NodeNext declarations
+        run: bun run check:package
+
+      - name: Build ChatGPT bindings
+        run: bun run --cwd packages/tauri-plugin-gau-chatgpt build
+
       - name: Test PostgreSQL adapter
         run: bun run test:pg
+
+  docs:
+    name: Check documentation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Check documentation types
+        run: bun run --cwd packages/docs check
+      - name: Build documentation
+        run: bun run --cwd packages/docs build
+      - name: Check documentation links
+        run: bun run --cwd packages/docs lint:docs
+      - name: Verify published documentation
+        run: bun run test:docs
 
   tauri:
     name: Native Tauri (${{ matrix.os }})
@@ -56,10 +89,20 @@ jobs:
           sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: packages/tauri-plugin-gau -> target
+          workspaces: |
+            packages/tauri-plugin-gau-chatgpt -> target
+            packages/gau-client -> target
       - name: Check formatting
-        run: cargo fmt --manifest-path packages/tauri-plugin-gau/Cargo.toml --check
+        run: cargo fmt --manifest-path packages/tauri-plugin-gau-chatgpt/Cargo.toml --check
       - name: Check native code
-        run: cargo clippy --locked --manifest-path packages/tauri-plugin-gau/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path packages/tauri-plugin-gau-chatgpt/Cargo.toml --all-targets -- -D warnings
       - name: Test native code
-        run: cargo test --locked --manifest-path packages/tauri-plugin-gau/Cargo.toml
+        run: cargo test --locked --manifest-path packages/tauri-plugin-gau-chatgpt/Cargo.toml
+      - name: Check Gau client formatting
+        run: cargo fmt --manifest-path packages/gau-client/Cargo.toml --check
+      - name: Lint Gau client
+        run: cargo clippy --locked --manifest-path packages/gau-client/Cargo.toml --all-targets --all-features -- -D warnings
+      - name: Test Gau client
+        run: |
+          cargo test --locked --manifest-path packages/gau-client/Cargo.toml
+          cargo test --locked --manifest-path packages/gau-client/Cargo.toml --all-features

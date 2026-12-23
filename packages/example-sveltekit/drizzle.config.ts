@@ -9,5 +9,4 @@ export default defineConfig({
     url: process.env.TURSO_DB_URL!,
   },
   verbose: true,
-  strict: true,
 })

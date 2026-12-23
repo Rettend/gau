@@ -3,53 +3,58 @@ title: Discord
 description: How to set up Discord as an OAuth provider with gau.
 ---
 
-### Resources
+## Create an application
 
-- [Arctic Discord Provider](https://arcticjs.dev/providers/discord)
-- [Discord Developer Portal](https://discord.com/developers/applications)
+Create an application in the [Discord Developer Portal](https://discord.com/developers/applications).
 
-### Environment variables
+## Callback URL
+
+Add the callback URL under "OAuth2" → "Redirects".
+
+```txt
+https://example.com/api/auth/callback/discord
+```
+
+Replace `https://example.com` with your app's public origin (your `baseURL`, or the request's origin when `baseURL` isn't set). `/api/auth` is the default `basePath`; if you changed it, use your own path.
+
+## Configure
 
 ```txt title=".env"
 DISCORD_CLIENT_ID=
 DISCORD_CLIENT_SECRET=
 ```
 
-### Callback URL
-
-Add the redirect URI in your Discord application under "OAuth2" → "General" → "Redirects".
-
-```
-/api/auth/callback/discord
-```
-
-### Config
-
-The `identify` and `email` scopes are requested by default.
-
 ```ts title="auth.ts"
 import process from 'node:process'
-import { createAuth } from '@rttnd/gau/core'
+import { createAuth } from '@rttnd/gau'
+import { MemoryAdapter } from '@rttnd/gau/adapters/memory'
 import { Discord } from '@rttnd/gau/oauth'
 
 export const auth = createAuth({
+  adapter: MemoryAdapter(), // Use a persistent adapter in production.
+  jwt: { secret: process.env.AUTH_SECRET! },
   providers: [
     Discord({
-      clientId: process.env.DISCORD_CLIENT_ID,
-      clientSecret: process.env.DISCORD_CLIENT_SECRET,
+      clientId: process.env.DISCORD_CLIENT_ID!,
+      clientSecret: process.env.DISCORD_CLIENT_SECRET!,
     }),
   ],
 })
 ```
 
-### Provider params
+## Options
 
-#### params
+- `clientId` and `clientSecret` (required): the credentials from the app you created.
+- `id`: the provider ID, used in routes, clients and stored accounts. The default is `'discord'`. To use Discord with two sets of options, add it twice with different IDs; see [One provider with several configurations](/guides/configuration/#one-provider-with-several-configurations).
+- `scopes`: the scopes to request. The default is `['identify', 'email']`. Setting `scopes` replaces the default list, so include every scope you need.
+- `redirectUri`: the full callback URL to send to Discord. By default gau builds it from `baseURL` (or the request's origin) and `basePath`, as shown above. Set it only when the provider must use a different URL.
+- `params`: extra query parameters added to the authorization URL.
+- `linkOnly`: set to `true` to allow Discord only for [linking](/guides/account-linking/) to a signed-in user, not for sign-in.
 
-> Type: `Record<string, string>`
->
-> Default: —
+## Email and tokens
 
-Extra query params appended to the authorization URL.
+The profile's name is the user's Discord display name, or their username if they haven't set one.
 
+The email counts as verified when Discord reports the account's email as verified.
 
+`auth.getAccessToken(userId, 'discord')` refreshes an expired access token when Discord issued a refresh token. See [refresh tokens](/guides/refresh-tokens/).

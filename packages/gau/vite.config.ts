@@ -1,11 +1,12 @@
 import type { UserConfig as PackConfig } from 'vite-plus/pack'
 import { execFile } from 'node:child_process'
-import { copyFile, glob, mkdir, unlink } from 'node:fs/promises'
+import { copyFile, glob, mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, resolve } from 'node:path'
 import process from 'node:process'
 import { promisify } from 'node:util'
 import { emitDts } from 'svelte2tsx'
+import ts from 'typescript'
 import { defineConfig } from 'vite-plus'
 
 const require = createRequire(import.meta.url)
@@ -13,13 +14,22 @@ const exec = promisify(execFile)
 
 const commonConfig = {
   format: ['esm'],
-  target: 'node20',
+  target: 'node22',
   sourcemap: true,
   dts: false,
   clean: true,
   outDir: 'dist',
   fixedExtension: false,
   minify: true,
+  deps: {
+    alwaysBundle: [
+      '@tauri-apps/api/event',
+      '@tauri-apps/api/core',
+      '@tauri-apps/plugin-deep-link',
+      '@tauri-apps/plugin-opener',
+    ],
+    neverBundle: ['@sveltejs/kit', '$app/navigation', '@solidjs/router', '@solidjs/web', 'solid-js'],
+  },
 } satisfies PackConfig
 
 function toEntryObject(paths: string[]) {
@@ -30,19 +40,38 @@ function toEntryObject(paths: string[]) {
   }, {})
 }
 
-async function generateSvelteDeclarations() {
+async function generateClientDeclarations(client: 'svelte' | 'marko') {
   const currentCwd = process.cwd()
-  process.chdir(resolve('src/client/svelte'))
+  process.chdir(resolve('src/client', client))
 
   try {
     await emitDts({
-      libRoot: '.',
-      declarationDir: '../../../dist/src/client/svelte',
+      libRoot: process.cwd(),
+      declarationDir: resolve(currentCwd, 'dist/src/client', client),
       tsconfig: 'tsconfig.json',
       svelteShimsPath: require.resolve('svelte2tsx/svelte-shims-v4.d.ts'),
     })
   } finally {
     process.chdir(currentCwd)
+  }
+}
+
+async function resolveDeclarationImports() {
+  const files = new Set((await Array.fromAsync(glob('dist/**/*.d.ts'))).map((file) => resolve(file)))
+  for (const file of files) {
+    const source = await readFile(file, 'utf8')
+    let output = source
+    // Work backwards so edits preserve the offsets of earlier imports, including import("..") types.
+    for (const { fileName, end } of ts.preProcessFile(source).importedFiles.reverse()) {
+      if (!ts.isExternalModuleNameRelative(fileName) || /\.[cm]?jsx?$/.test(fileName)) continue
+      const target = resolve(dirname(file), fileName)
+      const suffix = files.has(`${target}.d.ts`) ? '.js' : '/index.js'
+      if (suffix === '/index.js' && !files.has(resolve(target, 'index.d.ts'))) {
+        throw new Error(`Cannot resolve ${fileName} in ${file}`)
+      }
+      output = output.slice(0, end + 1) + suffix + output.slice(end + 1)
+    }
+    if (output !== source) await writeFile(file, output)
   }
 }
 
@@ -53,17 +82,14 @@ export default defineConfig(async () => {
 
   allEntries = allEntries.filter((e) => !/\.test\.(?:ts|tsx|svelte|svelte\.ts)$/.test(e))
 
-  const solidEntries = allEntries.filter((e) => /src[\\/]client[\\/]solid[\\/]index\.(?:ts|tsx)$/.test(e))
-  const solid2Entries = allEntries.filter((e) => /src[\\/]client[\\/]solid2[\\/]index\.(?:ts|tsx)$/.test(e))
+  const solidEntries = allEntries.filter((e) =>
+    /src[\\/]client[\\/]solid[\\/](?:Protected[\\/])?index\.(?:ts|tsx)$/.test(e),
+  )
   const svelteTsEntries = allEntries.filter((e) => /src[\\/]client[\\/]svelte[\\/].*\.svelte\.ts$/.test(e))
   const svelteComponentEntries = allEntries.filter((e) => /src[\\/]client[\\/]svelte[\\/].*\.svelte$/.test(e))
 
   const otherEntries = allEntries.filter(
-    (e) =>
-      !solidEntries.includes(e) &&
-      !solid2Entries.includes(e) &&
-      !svelteTsEntries.includes(e) &&
-      !svelteComponentEntries.includes(e),
+    (e) => !solidEntries.includes(e) && !svelteTsEntries.includes(e) && !svelteComponentEntries.includes(e),
   )
 
   return {
@@ -103,27 +129,17 @@ export default defineConfig(async () => {
             },
           },
         ],
-        deps: {
-          neverBundle: [
-            '@sveltejs/kit',
-            '$app/navigation',
-            '@solidjs/router',
-            '@solidjs/web',
-            '@tauri-apps/plugin-opener',
-            '@tauri-apps/api/core',
-            '@tauri-apps/api/event',
-          ],
-        },
         async onSuccess() {
           console.log('⚡️ Generating .d.ts files with tsgo...')
           await Promise.all([
             exec('bun', ['tsgo', '--project', 'tsconfig.json', '--outDir', 'dist/src']),
             exec('bun', ['tsgo', '--project', 'src/client/solid/tsconfig.json']),
-            exec('bun', ['tsgo', '--project', 'src/client/solid2/tsconfig.json']),
-            exec('bun', ['tsgo', '--project', 'src/client/marko/tsconfig.json']),
           ])
-          console.log('⚡️ Generating Svelte .d.ts files with svelte2tsx...')
-          await generateSvelteDeclarations()
+          console.log('⚡️ Generating Svelte and Marko .d.ts files...')
+          await generateClientDeclarations('svelte')
+          // tsgo emits an unbound generic in createMarkoAuth's inferred plugin actions.
+          await generateClientDeclarations('marko')
+          await resolveDeclarationImports()
           await exec('bun', ['run', 'marko-type-check', '-p', 'src/client/marko/tsconfig.tags.json'])
           for await (const path of glob('dist/**/*.tsbuildinfo')) await unlink(path)
           console.log('✅ Successfully generated .d.ts files.')
@@ -155,33 +171,6 @@ export default defineConfig(async () => {
         entry: toEntryObject(solidEntries),
         tsconfig: 'src/client/solid/tsconfig.json',
         minify: false,
-        deps: {
-          neverBundle: [
-            '@solidjs/router',
-            '@tauri-apps/plugin-opener',
-            '@tauri-apps/api/event',
-            '@tauri-apps/api/core',
-          ],
-        },
-        outExtensions() {
-          return { js: '.jsx' }
-        },
-      },
-      {
-        ...commonConfig,
-        entry: toEntryObject(solid2Entries),
-        tsconfig: 'src/client/solid2/tsconfig.json',
-        minify: false,
-        deps: {
-          neverBundle: [
-            '@solidjs/router',
-            '@solidjs/web',
-            '@tauri-apps/plugin-opener',
-            '@tauri-apps/api/event',
-            '@tauri-apps/api/core',
-            'solid-js',
-          ],
-        },
         outExtensions() {
           return { js: '.jsx' }
         },
@@ -192,15 +181,6 @@ export default defineConfig(async () => {
         minify: false,
         entry: toEntryObject(svelteTsEntries),
         tsconfig: 'src/client/svelte/tsconfig.json',
-        deps: {
-          neverBundle: [
-            '@sveltejs/kit',
-            '$app/navigation',
-            '@tauri-apps/plugin-opener',
-            '@tauri-apps/api/event',
-            '@tauri-apps/api/core',
-          ],
-        },
         outExtensions() {
           return { js: '.svelte.js' }
         },

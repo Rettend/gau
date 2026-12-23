@@ -2,10 +2,11 @@ import { createAuth } from '@rttnd/gau'
 import { MemoryAdapter } from '@rttnd/gau/adapters/memory'
 import { Discord, Facebook, GitHub, Google, Microsoft } from '@rttnd/gau/oauth'
 import { AstroAuth } from '@rttnd/gau/astro'
+import { lastUsedProvider } from '@rttnd/gau/plugins/lastUsedProvider'
+import { roles } from '@rttnd/gau/plugins/roles'
 
 export const auth = createAuth({
   adapter: MemoryAdapter(),
-  errorRedirect: '/auth/error',
   providers: [
     GitHub({
       clientId: import.meta.env.AUTH_GITHUB_ID ?? '',
@@ -26,7 +27,9 @@ export const auth = createAuth({
     }),
   ],
   jwt: {
-    secret: import.meta.env.AUTH_SECRET ?? (import.meta.env.DEV ? 'local-example-secret-change-before-deploying' : ''),
+    secret: import.meta.env.AUTH_SECRET,
   },
+  plugins: [roles(), lastUsedProvider()],
+  errorRedirect: '/auth/error',
 })
 export const gau = AstroAuth(auth)

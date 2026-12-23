@@ -1,75 +1,20 @@
-import type { AuthProvider } from './providers'
-import type { CreateAuthOptions, ProviderIds } from './createAuth'
-import type { GauServerSession, GauSession } from './index'
-import { createAuth, NULL_SESSION, toClientSession } from './index'
+import type { Auth } from './createAuth'
+import type { ClientSessionOf, ServerSessionOf } from './types'
+import { toClientSession } from './clientSession'
 import { getSessionTokenFromRequest } from './utils'
 
-export type AuthInstance<TProviders extends AuthProvider[]> = ReturnType<typeof createAuth<TProviders>>
+/** Reads and validates the request's session once, on first use. */
+export function createRequestSessionCache<TAuth extends Auth>(auth: TAuth, request: Request) {
+  let cachedServer: Promise<ServerSessionOf<TAuth> | null> | undefined
+  let cachedClient: Promise<ClientSessionOf<TAuth>> | undefined
 
-const providerIdsCache = new WeakMap<object, readonly string[]>()
-
-export function resolveAuth<const TProviders extends AuthProvider[]>(
-  optionsOrAuth: CreateAuthOptions<TProviders> | AuthInstance<TProviders>,
-): AuthInstance<TProviders> {
-  const isInstance = 'providerMap' in optionsOrAuth && 'signJWT' in optionsOrAuth
-  return isInstance
-    ? optionsOrAuth as AuthInstance<TProviders>
-    : createAuth(optionsOrAuth)
-}
-
-export function getAuthProviders<const TProviders extends AuthProvider[]>(
-  auth: AuthInstance<TProviders>,
-): ProviderIds<AuthInstance<TProviders>>[] {
-  let providers = providerIdsCache.get(auth)
-  if (!providers) {
-    providers = Array.from(auth.providerMap.keys())
-    providerIdsCache.set(auth, providers)
-  }
-  return [...providers] as ProviderIds<AuthInstance<TProviders>>[]
-}
-
-export async function resolveServerSession<const TProviders extends AuthProvider[]>(
-  auth: AuthInstance<TProviders>,
-  request: Request,
-): Promise<GauServerSession<ProviderIds<AuthInstance<TProviders>>>> {
-  const { token: sessionToken } = getSessionTokenFromRequest(request)
-  const providers = getAuthProviders(auth)
-
-  if (!sessionToken)
-    return { ...NULL_SESSION, providers }
-
-  try {
-    const validated = await auth.validateSession(sessionToken)
-    if (!validated)
-      return { ...NULL_SESSION, providers }
-
-    return { ...validated, providers }
-  }
-  catch {
-    return { ...NULL_SESSION, providers }
-  }
-}
-
-export function createRequestSessionCache<const TProviders extends AuthProvider[]>(
-  auth: AuthInstance<TProviders>,
-  request: Request,
-  preloadedServerSession?: GauServerSession<ProviderIds<AuthInstance<TProviders>>>,
-) {
-  let cachedServer: Promise<GauServerSession<ProviderIds<AuthInstance<TProviders>>>> | null = preloadedServerSession
-    ? Promise.resolve(preloadedServerSession)
-    : null
-  let cachedClient: Promise<GauSession<ProviderIds<AuthInstance<TProviders>>>> | null = null
-
-  const getServerSession = (): Promise<GauServerSession<ProviderIds<AuthInstance<TProviders>>>> => {
-    return cachedServer ??= resolveServerSession(auth, request)
+  async function readServerSession() {
+    const { token } = getSessionTokenFromRequest(request, auth)
+    return token ? await auth.validateSession(token) as ServerSessionOf<TAuth> | null : null
   }
 
-  const getSession = (): Promise<GauSession<ProviderIds<AuthInstance<TProviders>>>> => {
-    return cachedClient ??= getServerSession().then(toClientSession)
-  }
+  const getServerSession = () => cachedServer ??= readServerSession()
+  const getSession = () => cachedClient ??= getServerSession().then(session => toClientSession(session, auth))
 
-  return {
-    getServerSession,
-    getSession,
-  }
+  return { getServerSession, getSession }
 }

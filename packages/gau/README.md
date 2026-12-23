@@ -1,6 +1,6 @@
 # gau
 
-Framework-agnostic authentication for web and native apps, with database adapters, OAuth providers, and framework integrations.
+Sign-in, sessions and account linking for web and native apps, with OAuth and email providers, database adapters, and integrations for SvelteKit, Solid, Marko, Astro, Bun.serve, Elysia and Tauri.
 
 ```sh
 bun add @rttnd/gau

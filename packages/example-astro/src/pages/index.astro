@@ -1,9 +1,10 @@
 ---
 import Layout from '../layouts/Layout.astro';
 import AuthIsland from '../components/AuthIsland.svelte';
+import { auth } from '../server/auth';
 const session = await Astro.locals.getSession();
 ---
 <Layout>
   <h1 class="text-2xl tracking-tight mb-6">Authentication</h1>
-  <AuthIsland session={session} controls client:load />
+  <AuthIsland session={session} lastUsedProvider={auth.getLastUsedProvider(Astro.request)} controls client:load />
 </Layout>

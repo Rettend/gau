@@ -1,17 +1,17 @@
 ---
-title: Getting Started
-description: How to install and set up gau for the first time.
+title: Getting started
+description: Install gau and add GitHub sign-in to an app.
 ---
 
-import { Tabs, TabItem, Steps } from '@astrojs/starlight/components'
-import IconLink from 'starlight-plugin-icons/components/IconLink.astro'
+import { Tabs, TabItem, Steps, IconLink, IconLinkGroup } from '@/components'
 
-This guide will walk you through installing `@rttnd/gau` and setting it up for the first time.
+This guide adds GitHub sign-in to an app with a SQLite database. The server setup is nearly the same for every framework. Where it differs, pick yours in the tabs. The shared files are in `src/lib/server`, as SvelteKit expects. In other frameworks, put them in `src/server` instead.
 
 <br />
 
 <Steps>
 1. ##### Install the package
+
     <Tabs syncKey="pkg">
       <TabItem label="npm">
         ```sh
@@ -42,7 +42,8 @@ This guide will walk you through installing `@rttnd/gau` and setting it up for t
 
 2. ##### Set up environment variables
 
-    `gau` uses `AUTH_SECRET` for signing JWTs. You can generate a secure secret using the CLI:
+    gau signs sessions with a secret. Generate one with the CLI:
+
     <Tabs syncKey="pkg">
       <TabItem label="npm">
         ```sh
@@ -51,12 +52,12 @@ This guide will walk you through installing `@rttnd/gau` and setting it up for t
       </TabItem>
       <TabItem label="pnpm">
         ```sh
-        pnpm dlx gau secret
+        pnpm exec gau secret
         ```
       </TabItem>
       <TabItem label="yarn">
         ```sh
-        yarn dlx gau secret
+        yarn gau secret
         ```
       </TabItem>
       <TabItem label="bun">
@@ -66,43 +67,519 @@ This guide will walk you through installing `@rttnd/gau` and setting it up for t
       </TabItem>
       <TabItem label="ni">
         ```sh
-        nlx gau secret
+        nlx --local gau secret
         ```
       </TabItem>
     </Tabs>
-    
-    Then, add the output and your provider credentials to your `.env` file:
+
+    Next, create an OAuth app in your GitHub developer settings and set its callback URL to `http://localhost:5173/api/auth/callback/github`. Port 5173 is the default for SvelteKit and Solid. Use 4321 for Astro, and 3000 for Marko, Bun.serve and Elysia. The [GitHub](/providers/github/) page has the details.
+
+    Put the printed `AUTH_SECRET` and the GitHub app's client ID and secret in your `.env` file:
+
     ```txt title=".env"
     AUTH_SECRET="your-generated-secret"
     GITHUB_CLIENT_ID="your-github-client-id"
     GITHUB_CLIENT_SECRET="your-github-client-secret"
     ```
 
-3. ##### Choose your database adapter
+3. ##### Set up the database
 
-    `gau` uses a database adapter to connect to your database.
+    gau stores users and their provider accounts through a database adapter. This guide uses the [Drizzle](/adapters/drizzle/) adapter with a local SQLite file. Install Drizzle and the libSQL client:
 
-    <div class="row">
-      <IconLink href="/adapters/drizzle/" icon="i-icons:drizzle" title="Drizzle" flat />
-    </div>
+    <Tabs syncKey="pkg">
+      <TabItem label="npm">
+        ```sh
+        npm i drizzle-orm@1.0.0-rc.6 @libsql/client
+        npm i -D drizzle-kit@1.0.0-rc.6
+        ```
+      </TabItem>
+      <TabItem label="pnpm">
+        ```sh
+        pnpm add drizzle-orm@1.0.0-rc.6 @libsql/client
+        pnpm add -D drizzle-kit@1.0.0-rc.6
+        ```
+      </TabItem>
+      <TabItem label="yarn">
+        ```sh
+        yarn add drizzle-orm@1.0.0-rc.6 @libsql/client
+        yarn add -D drizzle-kit@1.0.0-rc.6
+        ```
+      </TabItem>
+      <TabItem label="bun">
+        ```sh
+        bun add drizzle-orm@1.0.0-rc.6 @libsql/client
+        bun add -D drizzle-kit@1.0.0-rc.6
+        ```
+      </TabItem>
+      <TabItem label="ni">
+        ```sh
+        ni drizzle-orm@1.0.0-rc.6 @libsql/client
+        ni -D drizzle-kit@1.0.0-rc.6
+        ```
+      </TabItem>
+    </Tabs>
 
-4. ##### Choose your integration
+    Define gau's tables with `gauSchema()` and create the database client:
 
-    <div class="row">
-      <IconLink href="/integrations/sveltekit/" icon="i-material-icon-theme:svelte" title="SvelteKit" flat />
-      <IconLink href="/integrations/solidstart/" icon="i-devicon:solidjs" title="SolidStart" flat />
-    </div>
-    <div class="row">
-      <IconLink href="/runtimes/tauri/" icon="i-material-icon-theme:tauri" title="Tauri" flat />
-    </div>
+    ```ts title="src/lib/server/db/schema.ts"
+    import { gauSchema } from '@rttnd/gau/adapters/drizzle/sqlite'
 
-5. ##### Add OAuth Providers
+    export const { users: Users, accounts: Accounts, verification: Verification } = gauSchema()
+    ```
 
-    <div class="row">
-      <IconLink href="/providers/github/" icon="i-simple-icons:github" title="GitHub" flat />
-      <IconLink href="/providers/discord/" icon="i-bigicons:discord" title="Discord" flat />
-      <IconLink href="/providers/google/" icon="i-logos:google-icon" title="Google" flat />
-      <IconLink href="/providers/microsoft/" icon="i-logos:microsoft-icon" title="Microsoft" flat />
-      <IconLink href="/providers/facebook/" icon="i-logos:facebook" title="Facebook" flat />
-    </div> 
+    ```ts title="src/lib/server/db/index.ts"
+    import { createClient } from '@libsql/client'
+    import { drizzle } from 'drizzle-orm/libsql'
+
+    export const db = drizzle({ client: createClient({ url: 'file:local.db' }) })
+    ```
+
+    Point Drizzle Kit at both files:
+
+    ```ts title="drizzle.config.ts"
+    import { defineConfig } from 'drizzle-kit'
+
+    export default defineConfig({
+      schema: './src/lib/server/db/schema.ts',
+      dialect: 'sqlite',
+      dbCredentials: { url: 'file:local.db' },
+    })
+    ```
+
+    Then create the tables:
+
+    <Tabs syncKey="pkg">
+      <TabItem label="npm">
+        ```sh
+        npx drizzle-kit push
+        ```
+      </TabItem>
+      <TabItem label="pnpm">
+        ```sh
+        pnpm exec drizzle-kit push
+        ```
+      </TabItem>
+      <TabItem label="yarn">
+        ```sh
+        yarn drizzle-kit push
+        ```
+      </TabItem>
+      <TabItem label="bun">
+        ```sh
+        bunx drizzle-kit push
+        ```
+      </TabItem>
+      <TabItem label="ni">
+        ```sh
+        nlx --local drizzle-kit push
+        ```
+      </TabItem>
+    </Tabs>
+
+    The [Drizzle](/adapters/drizzle/) page covers PostgreSQL, custom columns and migrations.
+
+4. ##### Configure gau
+
+    First, get your environment variables:
+
+    <Tabs syncKey="framework">
+      <TabItem label="SvelteKit">
+        ```ts title="src/lib/server/auth.ts"
+        import { env } from '$env/dynamic/private'
+        ```
+      </TabItem>
+      <TabItem label="Solid">
+        ```ts title="src/server/auth.ts"
+        import { env } from 'node:process'
+        ```
+      </TabItem>
+      <TabItem label="Marko">
+        ```ts title="src/server/auth.ts"
+        import { env } from 'node:process'
+        ```
+      </TabItem>
+      <TabItem label="Astro">
+        ```ts title="src/server/auth.ts"
+        const env = import.meta.env
+        ```
+      </TabItem>
+      <TabItem label="Bun.serve">
+        ```ts title="src/server/auth.ts"
+        import { env } from 'node:process'
+        ```
+      </TabItem>
+      <TabItem label="Elysia">
+        ```ts title="src/server/auth.ts"
+        import { env } from 'node:process'
+        ```
+      </TabItem>
+    </Tabs>
+
+    In the same file, call `createAuth` with the adapter, a provider and the secret:
+
+    ```ts
+    import { createAuth } from '@rttnd/gau'
+    import { DrizzleAdapter } from '@rttnd/gau/adapters/drizzle'
+    import { GitHub } from '@rttnd/gau/oauth'
+    import { db } from './db'
+    import { Accounts, Users, Verification } from './db/schema'
+
+    export const auth = createAuth({
+      adapter: DrizzleAdapter(db, { users: Users, accounts: Accounts, verification: Verification }),
+      providers: [
+        GitHub({
+          clientId: env.GITHUB_CLIENT_ID!,
+          clientSecret: env.GITHUB_CLIENT_SECRET!,
+        }),
+      ],
+      jwt: {
+        secret: env.AUTH_SECRET!,
+      },
+    })
+
+    export type Auth = typeof auth
+    ```
+
+    [Configuration](/guides/configuration/) lists every option.
+
+5. ##### Mount the handler
+
+    gau serves its routes under `/api/auth`. Wrap `auth` for your framework, then add a catch-all route and the middleware:
+
+    <Tabs syncKey="framework">
+      <TabItem label="SvelteKit">
+        ```ts title="src/lib/server/auth.ts"
+        import { SvelteKitAuth } from '@rttnd/gau/sveltekit'
+
+        // Below createAuth
+        export const gau = SvelteKitAuth(auth)
+        ```
+
+        ```ts title="src/routes/api/auth/[...gau]/+server.ts"
+        import { gau } from '$lib/server/auth'
+
+        export const { GET, POST, OPTIONS } = gau
+        ```
+
+        ```ts title="src/hooks.server.ts"
+        import { gau } from '$lib/server/auth'
+
+        export const { handle } = gau
+        ```
+
+        The hook gives your server code `locals.getSession()` and refreshes sessions. The [SvelteKit](/integrations/sveltekit/) page explains these files and the types for `locals`.
+      </TabItem>
+      <TabItem label="Solid">
+        ```ts title="src/server/auth.ts"
+        import { SolidAuth } from '@rttnd/gau/solid'
+
+        // Below createAuth
+        export const gau = SolidAuth(auth)
+        ```
+
+        ```ts title="src/routes/api/auth/[...gau].ts"
+        import { gau } from '~/server/auth'
+
+        export const { GET, POST, OPTIONS } = gau
+        ```
+
+        ```ts title="src/middleware.ts"
+        import { createAPIHandler } from 'filesystem-routing/api'
+        import routes from 'virtual:file-routes'
+        import { gau } from './server/auth'
+
+        export default [
+          gau.middleware,
+          createAPIHandler(routes),
+        ]
+        ```
+
+        The middleware gives your server code `locals.getSession()` and refreshes sessions. The [Solid](/integrations/solid/#mount-the-auth-routes) page has the Vite config these files need and the types for `locals`.
+      </TabItem>
+      <TabItem label="Marko">
+        ```ts title="src/server/auth.ts"
+        import { MarkoRunAuth } from '@rttnd/gau/marko-run'
+
+        // Below createAuth
+        export const gau = MarkoRunAuth(auth)
+        ```
+
+        ```ts title="src/routes/api/auth/$$gau/+handler.ts"
+        import { gau } from '../../../../server/auth'
+
+        export const GET = Run.GET(gau.GET)
+        export const POST = Run.POST(gau.POST)
+        export const OPTIONS = Run.OPTIONS(gau.OPTIONS)
+        ```
+
+        ```ts title="src/routes/+middleware.ts"
+        import { gau } from '../server/auth'
+
+        export default Run.ALL(gau.middleware)
+        ```
+
+        The middleware refreshes sessions. Read the session with `gau.getSession(ctx.request)`. The [Marko](/integrations/marko/) page explains these files.
+      </TabItem>
+      <TabItem label="Astro">
+        ```ts title="src/server/auth.ts"
+        import { AstroAuth } from '@rttnd/gau/astro'
+
+        // Below createAuth
+        export const gau = AstroAuth(auth)
+        ```
+
+        ```ts title="src/pages/api/auth/[...gau].ts"
+        import { gau } from '../../../server/auth'
+
+        export const prerender = false
+        export const { GET, POST, OPTIONS } = gau
+        ```
+
+        ```ts title="src/middleware.ts"
+        import { gau } from './server/auth'
+
+        export const onRequest = gau.onRequest
+        ```
+
+        The middleware gives your server code `Astro.locals.getSession()` and refreshes sessions. The [Astro](/integrations/astro/) page has the server adapter your app needs and the types for `locals`.
+      </TabItem>
+      <TabItem label="Vanilla">
+        The vanilla client runs in the browser and works with any of these servers. For a server that isn't listed, mount `createWebAuth(auth).handle` from `@rttnd/gau`. It takes a `Request` and returns a `Response`. See [`createWebAuth`](/reference/core-api/#createwebauth).
+      </TabItem>
+      <TabItem label="Bun.serve">
+        ```ts title="src/server/auth.ts"
+        import { createWebAuth } from '@rttnd/gau'
+
+        // Below createAuth
+        export const gau = createWebAuth(auth)
+        ```
+
+        ```ts title="src/index.ts"
+        import { gau } from './server/auth'
+
+        Bun.serve({
+          routes: {
+            '/api/auth/*': gau.handle,
+          },
+        })
+        ```
+
+        Start the server with `NODE_ENV=development` while developing. The [Bun.serve](/integrations/bun-serve/) page explains why, and shows how to refresh sessions.
+      </TabItem>
+      <TabItem label="Elysia">
+        ```ts title="src/server/auth.ts"
+        import { createWebAuth } from '@rttnd/gau'
+
+        // Below createAuth
+        export const gau = createWebAuth(auth)
+        ```
+
+        ```ts title="src/index.ts"
+        import { Elysia } from 'elysia'
+        import { gau } from './server/auth'
+
+        new Elysia()
+          .all('/api/auth/*', ({ request }) => gau.handle(request), { parse: 'none' })
+          .listen(3000)
+        ```
+
+        Start the server with `NODE_ENV=development` while developing. The [Elysia](/integrations/elysia/) page explains why, and shows how to refresh sessions.
+      </TabItem>
+    </Tabs>
+
+    Each framework has its own page with the full setup:
+
+    <IconLinkGroup>
+      <IconLink href="/integrations/sveltekit/" icon="material-icon-theme:svelte" title="SvelteKit" />
+      <IconLink href="/integrations/solid/" icon="devicon:solidjs" title="Solid" />
+      <IconLink href="/integrations/marko/" icon="material-icon-theme:markojs" title="Marko" />
+      <IconLink href="/integrations/astro/" icon="vscode-icons:file-type-astro" title="Astro" />
+    </IconLinkGroup>
+    <IconLinkGroup>
+      <IconLink href="/integrations/vanilla/" icon="material-icon-theme:typescript" title="Vanilla" />
+      <IconLink href="/integrations/bun-serve/" icon="logos:bun" title="Bun.serve" />
+      <IconLink href="/integrations/elysia/" icon="local:elysia" title="Elysia" />
+      <IconLink href="/runtimes/tauri/" icon="material-icon-theme:tauri" title="Tauri" />
+    </IconLinkGroup>
+
+6. ##### Add a sign-in button
+
+    <Tabs syncKey="framework">
+      <TabItem label="SvelteKit">
+        Wrap your app in `AuthProvider` so components can read the session:
+
+        ```svelte title="src/routes/+layout.svelte"
+        <script lang='ts'>
+          import AuthProvider from '@rttnd/gau/client/svelte/AuthProvider.svelte'
+
+          const { children } = $props()
+        </script>
+
+        <AuthProvider>
+          {@render children()}
+        </AuthProvider>
+        ```
+
+        Then call `signIn` and `signOut` from any component:
+
+        ```svelte title="src/routes/+page.svelte"
+        <script lang='ts'>
+          import type { Auth } from '$lib/server/auth'
+          import { useAuth } from '@rttnd/gau/client/svelte'
+
+          const auth = useAuth<Auth>()
+        </script>
+
+        {#if auth.session.user}
+          <p>Signed in as {auth.session.user.name}</p>
+          <button onclick={() => auth.signOut()}>Sign out</button>
+        {:else}
+          <button onclick={() => auth.signIn('github')}>Sign in with GitHub</button>
+        {/if}
+        ```
+      </TabItem>
+      <TabItem label="Solid">
+        Wrap your routes in `AuthProvider` so components can read the session:
+
+        ```tsx title="src/App.tsx"
+        import { AuthProvider } from '@rttnd/gau/client/solid'
+        import { Router } from './router'
+
+        export default function App() {
+          return <Router>{props => <AuthProvider>{props.children}</AuthProvider>}</Router>
+        }
+        ```
+
+        Then call `signIn` and `signOut` from any component:
+
+        ```tsx title="src/routes/index.tsx"
+        import type { Auth } from '~/server/auth'
+        import { useAuth } from '@rttnd/gau/client/solid'
+        import { Show } from 'solid-js'
+
+        export default function Home() {
+          const auth = useAuth<Auth>()
+
+          return (
+            <Show
+              when={auth.session().user}
+              fallback={<button onClick={() => auth.signIn('github')}>Sign in with GitHub</button>}
+            >
+              <p>Signed in as {auth.session().user?.name}</p>
+              <button onClick={() => auth.signOut()}>Sign out</button>
+            </Show>
+          )
+        }
+        ```
+      </TabItem>
+      <TabItem label="Marko">
+        Read the session in the page's handler and pass it to the page. A link starts sign-in and a form signs out:
+
+        ```ts title="src/routes/+handler.ts"
+        import { gau } from '../server/auth'
+
+        export const GET = Run.GET(async (ctx, next) => next({ session: await gau.getSession(ctx.request) }))
+        ```
+
+        ```marko title="src/routes/+page.marko"
+        <const/session=$global.data.session>
+        <if=session.user>
+          <p>Signed in as ${session.user.name}</p>
+          <form method="post" action="/api/auth/signout?redirectTo=/">
+            <button>Sign out</button>
+          </form>
+        </if>
+        <else>
+          <a href="/api/auth/github?redirectTo=/">Sign in with GitHub</a>
+        </else>
+        ```
+      </TabItem>
+      <TabItem label="Astro">
+        Read the session in the page. A link starts sign-in and a form signs out:
+
+        ```astro title="src/pages/index.astro"
+        ---
+        export const prerender = false
+
+        const { user } = await Astro.locals.getSession()
+        ---
+
+        {user ? (
+          <>
+            <p>Signed in as {user.name}</p>
+            <form method="post" action="/api/auth/signout?redirectTo=/" data-astro-reload>
+              <button>Sign out</button>
+            </form>
+          </>
+        ) : (
+          <a href="/api/auth/github?redirectTo=/" data-astro-reload>Sign in with GitHub</a>
+        )}
+        ```
+      </TabItem>
+      <TabItem label="Vanilla">
+        Add a button to your page, and load your bundled browser code after it:
+
+        ```html title="index.html"
+        <button id="auth"></button>
+        <script type="module" src="/main.js"></script>
+        ```
+
+        Then create a client and call `signIn` and `signOut` from the button:
+
+        ```ts title="src/client/main.ts"
+        import type { Auth } from '../server/auth'
+        import { createAuthClient } from '@rttnd/gau/client/vanilla'
+
+        const auth = createAuthClient<Auth>({ baseUrl: '/api/auth' })
+        const button = document.querySelector<HTMLButtonElement>('#auth')!
+
+        auth.onSessionChange(({ user }) => {
+          button.textContent = user ? 'Sign out' : 'Sign in with GitHub'
+          button.onclick = () => user ? auth.signOut() : auth.signIn('github')
+        })
+        await auth.refreshSession()
+        ```
+      </TabItem>
+      <TabItem label="Bun.serve">
+        Read the session in the page's handler. A link starts sign-in and a form signs out:
+
+        ```ts title="src/index.ts"
+        async function home(request: Request) {
+          const { user } = await gau.getSession(request)
+          const body = user
+            ? `<p>Signed in as ${Bun.escapeHTML(user.name ?? user.id)}</p>
+               <form method="post" action="/api/auth/signout?redirectTo=/"><button>Sign out</button></form>`
+            : `<a href="/api/auth/github?redirectTo=/">Sign in with GitHub</a>`
+          return new Response(body, { headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+        }
+        ```
+
+        Add it to `routes` as `'/': home`.
+      </TabItem>
+      <TabItem label="Elysia">
+        Read the session in the page's handler. A link starts sign-in and a form signs out:
+
+        ```ts title="src/index.ts"
+        async function home({ request }: { request: Request }) {
+          const { user } = await gau.getSession(request)
+          const body = user
+            ? `<p>Signed in as ${Bun.escapeHTML(user.name ?? user.id)}</p>
+               <form method="post" action="/api/auth/signout?redirectTo=/"><button>Sign out</button></form>`
+            : `<a href="/api/auth/github?redirectTo=/">Sign in with GitHub</a>`
+          return new Response(body, { headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+        }
+        ```
+
+        Add it to your app with `.get('/', home)`.
+      </TabItem>
+    </Tabs>
+
+    Start the dev server, open your app and sign in.
 </Steps>
+
+## Next steps
+
+- Add more [providers](/providers/), or [email sign-in](/providers/email/).
+- Let users [link](/guides/account-linking/) several providers to one account.
+- [Protect pages](/guides/protected-routes/) that need a signed-in user.
+- Before you deploy, set [`baseURL`](/guides/configuration/#baseurl) and read [Security](/guides/security/).

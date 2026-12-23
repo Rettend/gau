@@ -1,0 +1,109 @@
+---
+title: Plugins
+description: Add server and client features with plugins.
+---
+
+Install server plugins in the `plugins` array of `createAuth`. A plugin that depends on another must come after it in the list.
+
+```ts
+import { createAuth } from '@rttnd/gau'
+import { MemoryAdapter } from '@rttnd/gau/adapters/memory'
+import { roles } from '@rttnd/gau/plugins/roles'
+import { impersonation } from '@rttnd/gau/plugins/impersonation'
+import { lastUsedProvider } from '@rttnd/gau/plugins/lastUsedProvider'
+
+export const auth = createAuth({
+  adapter: MemoryAdapter(),
+  providers: [],
+  jwt: { secret: process.env.AUTH_SECRET! },
+  plugins: [roles(), impersonation(), lastUsedProvider()],
+})
+```
+
+gau has three built-in plugins:
+
+- [Roles](/guides/role-based-access-control/) assigns new users a role and adds an admin check.
+- [Impersonation](/advanced/user-impersonation/) lets administrators act as another user for a limited time. It requires `roles()`.
+- [Last used provider](/guides/last-used-provider/) remembers which provider a user last signed in with.
+
+Impersonation and last used provider also have client plugins. If your client is typed with the server's `auth`, you must pass those client plugins to the client, keyed by plugin ID. Each plugin's page shows how.
+
+## Writing a plugin
+
+A plugin is an object that implements `GauPlugin`. Its `id` must be camelCase, unique, and different from every provider ID and core route name. The second type parameter describes what the plugin adds. `api` extends `auth`, and `user` extends the user in both kinds of session.
+
+```ts
+import type { GauPlugin } from '@rttnd/gau'
+
+export function greeting(): GauPlugin<'greeting', { user: { greeting: string } }> {
+  return {
+    id: 'greeting',
+    user: user => ({ greeting: `Hello, ${user.name ?? 'there'}` }),
+  }
+}
+```
+
+For session data, declare `claims` for the verified fields you read on the server and `session` for the fields you send to the client. Declaring a type doesn't write claims or expose them. For example, if you issue sessions with `data: { plan: 'pro' }`, this plugin shows the browser only whether the user has a paid plan:
+
+```ts
+import type { GauPlugin } from '@rttnd/gau'
+
+type PlanFields = {
+  claims: { plan?: string }
+  session: { isPro: boolean }
+}
+
+export const plan: GauPlugin<'plan', PlanFields> = {
+  id: 'plan',
+  session: {
+    toClient: claims => ({ isPro: claims.plan === 'pro' }),
+  },
+}
+```
+
+`getServerSession()` gives you `session.plan`. `getSession()` gives you `session.isPro`. See [Session management](/guides/session-management/#reading-the-session) for the session types.
+
+A plugin can have these members. Besides `id`, only those that return a declared type are required: `init` for `api`, `user` for `user` and `session.toClient` for `session`.
+
+- `requires`: IDs of plugins that must appear earlier in the list. `createAuth` throws when one is missing.
+- `init({ auth, kit })`: runs once when `createAuth` builds `auth`, in plugin order. The object it returns is merged onto `auth`, which is how a plugin adds an API such as `auth.isAdmin`. It can't replace a member `auth` already has. `kit.mintSession` signs a session for a user, and `kit.signer(purpose)` creates a signer for the plugin's own tokens. Both require `jwt.secret`.
+- `hooks`: the same [hooks](/guides/hooks/) as `createAuth`. Plugin hooks run before your application's hooks.
+- `routes`: an array of `{ method, path, handler }`. `method` is `'GET'` or `'POST'`, and `path` is an exact lowercase path such as `/start`. Routes are mounted at `{basePath}/{id}{path}`, for example `/api/auth/impersonation/start`. POST routes get the same Origin check as core routes. The handler receives `request`, `url`, `auth`, `cookies`, `kit` and `getServerSession()`, and returns a `Response`. `getServerSession()` returns `null` when the request has no valid session. It includes provider tokens, so pass it through `toClientSession(session, auth)` before sending it to the browser.
+- `user(user)`: returns fields to add to session users, including the user sent to the browser. It must be synchronous and pure. It can't override core fields such as `id` or `role`.
+- `session.toClient(claims)`: copies fields from the verified session claims to the client session. Only return claims that are safe to send to the browser.
+- `session.maxExpiry(claims)`: returns the latest allowed expiry in epoch seconds, or `undefined` for no limit. Sessions carrying the claim can't outlive it, even when refreshed.
+- `session.canChangeLogins(claims)`: decides whether the session may link or unlink sign-in methods, or sign out everywhere.
+- `session.verify(claims, { auth })`: runs on every session validation and refresh, after the signature and session version are checked.
+
+`canChangeLogins` and `verify` must return exactly `true` to allow the action. Returning anything else refuses it. If `verify` throws, for example because a service it asks is down, the request fails with `500 SESSION_VALIDATION_FAILED` and the user stays signed in for the next try. If `canChangeLogins` throws, the action is refused. Return `true` right away for sessions your plugin doesn't own.
+
+gau checks `canChangeLogins` when linking starts, on the provider callback of a link started with a session cookie, when email linking starts and completes, on unlink, and on `POST /signout?everywhere=true`. A plain sign-out and `auth.revokeSessions()` aren't affected. When `verify` refuses, the session ends, for example because a claim refers to a user who has lost access.
+
+## Client plugins
+
+A client plugin implements `GauClientPlugin`. Its `setup(host)` runs once per client, including during server rendering, and returns these. `state` and `actions` are required when the plugin's type declares them:
+
+- `state`: the plugin's initial state. Declare every key here. Update it with `host.setState(patch)`.
+- `actions`: functions added to the client, such as `startImpersonation`. On the client, they always return a promise.
+- `onSignIn(provider)`: runs when a sign-in starts, before navigation. It also runs for email sign-in.
+- `onSessionChange(next, previous)`: runs after the session changes and before session listeners.
+
+`host` also provides `baseUrl`, the current `session`, `request(path, init)` for calling the plugin's auth routes with the client's credentials, and `refreshSession()`.
+
+```ts
+import type { GauClientPlugin } from '@rttnd/gau/client/vanilla'
+
+export function greetingClient(): GauClientPlugin<'greeting', { greetedAt: number | null }> {
+  return {
+    id: 'greeting',
+    setup(host) {
+      return {
+        state: { greetedAt: null },
+        onSessionChange(next) {
+          if (next.user) host.setState({ greetedAt: Date.now() })
+        },
+      }
+    },
+  }
+}
+```

@@ -1,245 +1,368 @@
 ---
-title: Error Handling
-description: Understanding and customizing error handling in gau.
+title: Error handling
+description: How gau reports errors, and how to show your own error page.
 ---
 
-import { Tabs, TabItem, Code } from '@astrojs/starlight/components'
-import Aside from 'starlight-plugin-icons/components/Aside.astro'
+import { Tabs, TabItem } from '@/components'
 
-This guide explains how to handle `gau` errors.
+gau uses three error classes:
 
-## GauError Class
+- `GauConfigError`: `createAuth` throws it at startup when an option is invalid. Its message is meant for you, not for users.
+- `GauError`: a request to gau's routes failed. It has a `code`, an HTTP `status` and a `message`.
+- `GauClientError`: thrown by the client helpers, such as `signIn` or `unlinkAccount`. It has the same `code` and `message`, and a `status` when the server responded. When the server can't be reached, the code is `NETWORK_ERROR` and `status` is `undefined`.
 
-All errors thrown by gau handlers are `GauError` instances with a specific error code. You can import and use these in your own code:
+## How errors are returned
 
-```ts
-import { GauError, ErrorCodes } from '@rttnd/gau'
+gau decides per request whether a person or a program is waiting for the answer.
 
-// Using default message and status
-throw new GauError(ErrorCodes.UNAUTHORIZED)
+Browser navigations get a page: starting a sign-in or link (`GET /:provider`, `GET /link/:provider`), provider callbacks (`GET /callback/:provider`), the email confirmation (`POST /callback/email`), the account link confirmation (`POST /link/:provider`), and other `GET` requests that accept HTML. By default gau shows its built-in error page. You can send users to your own page with [`errorRedirect`](#errorredirect-option) or return any response from [`onError`](#onerror-hook).
 
-// With options only
-throw new GauError(ErrorCodes.CSRF_INVALID, { redirectUrl: '/login' })
+All other requests get JSON with the error's status:
 
-// With custom message
-throw new GauError(ErrorCodes.PROVIDER_NOT_FOUND, `Provider "${id}" not found`)
+```json
+{ "error": { "code": "SESSION_INVALID", "message": "Invalid session" } }
 ```
 
-## Configuring Error Handling
+This includes every other `POST` request, `GET /session`, `GET /jwks`, and any request that sends a bearer token, asks for JSON, or uses `?redirect=false`.
 
-### onError Hook
+gau reads at most 4 KiB of a request body. A larger body fails with `413 PAYLOAD_TOO_LARGE`, always as JSON.
 
-The `onError` hook lets you customize how errors are handled. You can log errors, modify responses, or redirect users to specific pages based on the error type.
+For each failed request gau tries, in order:
+
+1. The `onError` hook. If it returns a `Response` and the request is a browser navigation, gau sends that response.
+2. `errorRedirect`, for browser navigations.
+3. The built-in error page for browser navigations, or JSON for everything else.
+
+## onError hook
+
+`hooks.onError` runs for every error on gau's routes. Use it to log errors, or to choose the response for a browser navigation:
 
 ```ts
 import { createAuth, ErrorCodes, redirect } from '@rttnd/gau'
 
-const auth = createAuth({
-  // ... other options
+export const auth = createAuth({
+  // ...
+  hooks: {
+    onError: ({ error, request }) => {
+      console.error('Auth error:', error.code, error.status)
 
-  onError: ({ error, request }) => {
-    // Log all auth errors
-    console.error('Auth error:', error.code, error.message)
-    
-    // Return a Response to override default behavior
-    if (error.code === ErrorCodes.CSRF_INVALID) {
-      return redirect('/login?error=session_expired')
-    }
-    
-    // Return undefined to fall back to errorRedirect or default behavior
+      if (error.code === ErrorCodes.CSRF_INVALID)
+        return redirect('/login?error=expired')
+
+      // Return nothing to fall back to errorRedirect or the default.
+    },
   },
 })
 ```
 
-### errorRedirect Option
+`error.cause` can hold a server-side diagnostic, such as the `error` and `error_description` a provider sent back. gau omits it from responses and may replace the underlying exception with a generic explanation. Keep diagnostics on the server.
 
-For user-facing errors (OAuth flow), you can specify a URL to redirect to. Error details are passed as query parameters.
+Without an `onError` hook, gau logs server errors, and other errors that have a cause, to the console. In development it logs the whole cause, in production only the innermost error's name and message.
+
+If `onError` throws, gau logs the error code and continues with the next step.
+
+gau also calls `onError` when an `onSignIn`, `onSignOut` or `onAfterLinkAccount` hook throws. Those errors have the code `AUTH_HOOK_FAILED` and don't change the response.
+
+## errorRedirect option
+
+Set `errorRedirect` to send browser navigations that fail to your own page:
 
 ```ts
-const auth = createAuth({
-  // Redirect user-facing errors to your custom error page
+export const auth = createAuth({
+  // ...
   errorRedirect: '/auth/error',
 })
 ```
 
-<Aside type="note">
-  For SvelteKit and SolidStart integrations, `errorRedirect` defaults to `/auth/error` automatically.
-</Aside>
+gau redirects there with these query parameters:
 
-## Error Response Formats
+- `code`: the error code, such as `ACCOUNT_ALREADY_LINKED`.
+- `message`: a message you can show to the user.
+- `status`: the HTTP status.
+- `redirect`: where the user can go back to, when the error has one.
 
-Gau uses **route-based detection** to determine whether to return HTML or JSON:
+The `errorRedirect` URL must be a path or an absolute URL on a [trusted origin](/guides/configuration/#trustedorigins); otherwise gau redirects to `/`. Without `errorRedirect`, gau shows its built-in error page.
 
-| Request Type | Example Routes | Default Response |
-|-------------|----------------|------------------|
-| User-facing | `GET /:provider`, `GET /callback/:provider` | HTML error page or redirect |
-| API | `GET /session`, `POST /signout` | JSON: `{ error: 'message', code: 'ERROR_CODE' }` |
+## Creating an error page
 
-### Response Priority
+Read the query parameters, and pass `redirect` through `safeRedirect` before you link to it. `safeRedirect` returns `/` for anything that isn't a path on your site, such as a `javascript:` URL or another domain.
 
-1. If `onError` returns a `Response`, that's used
-2. For user-facing requests with `errorRedirect` set, redirects with query params
-3. Otherwise, renders a styled HTML error page (user-facing) or returns JSON (API)
-
-## Creating an Error Page
-
-When using `errorRedirect`, gau passes these query parameters:
-
-- `code` - The error code (e.g., `CSRF_INVALID`)
-- `message` - Human-readable error message
-- `status` - HTTP status code
-- `redirect` - Optional URL to redirect back to
-
-<Tabs>
+<Tabs syncKey="framework">
   <TabItem label="SvelteKit">
-```svelte
-<!-- src/routes/auth/error/+page.svelte -->
-<script lang="ts">
-  import { page } from '$app/state'
-  import { ErrorCodes, type ErrorCode } from '@rttnd/gau'
+    ```svelte title="src/routes/auth/error/+page.svelte"
+    <script lang="ts">
+      import type { ErrorCode } from '@rttnd/gau'
+      import { page } from '$app/state'
+      import { safeRedirect } from '@rttnd/gau'
 
-  const code = $derived(page.url.searchParams.get('code') as ErrorCode | null)
-  const message = $derived(page.url.searchParams.get('message'))
-  const redirect = $derived(page.url.searchParams.get('redirect') || '/')
-</script>
+      const code = $derived(page.url.searchParams.get('code') as ErrorCode | null)
+      const message = $derived(page.url.searchParams.get('message'))
+      const back = $derived(safeRedirect(page.url.searchParams.get('redirect') ?? '/'))
+    </script>
 
-<svelte:head>
-  <title>Authentication Error</title>
-</svelte:head>
-
-<div class="error-container">
-  <h1>Authentication Error</h1>
-  <p class="message">{message}</p>
-  {#if code}
-    <p class="code">{code}</p>
-  {/if}
-  <a href={redirect}>Go back</a>
-</div>
-```
+    <h1>Could not sign you in</h1>
+    <p>{message}</p>
+    {#if code}
+      <p><code>{code}</code></p>
+    {/if}
+    <a href={back}>Go back</a>
+    ```
   </TabItem>
-  <TabItem label="SolidStart">
-```tsx
-// src/routes/auth/error.tsx
-import { useSearchParams } from '@solidjs/router'
-import type { ErrorCode } from '@rttnd/gau'
+  <TabItem label="Solid">
+    ```tsx title="src/routes/auth/error.tsx"
+    import type { ErrorCode } from '@rttnd/gau'
+    import { safeRedirect } from '@rttnd/gau'
+    import { useSearchParams } from '@solidjs/router'
 
-export default function AuthErrorPage() {
-  const [params] = useSearchParams()
-  
-  const code = () => params.code as ErrorCode | undefined
-  const message = () => params.message
-  const redirect = () => params.redirect || '/'
+    export default function AuthErrorPage() {
+      const [params] = useSearchParams()
 
-  return (
-    <div class="error-container">
-      <h1>Authentication Error</h1>
-      <p class="message">{message()}</p>
-      {code() && <p class="code">{code()}</p>}
-      <a href={redirect()}>Go back</a>
-    </div>
-  )
-}
-```
+      const code = () => params.code as ErrorCode | undefined
+      const back = () => safeRedirect(typeof params.redirect === 'string' ? params.redirect : '/')
+
+      return (
+        <div>
+          <h1>Could not sign you in</h1>
+          <p>{params.message}</p>
+          {code() && <p><code>{code()}</code></p>}
+          <a href={back()}>Go back</a>
+        </div>
+      )
+    }
+    ```
+  </TabItem>
+  <TabItem label="Marko">
+    ```marko title="src/routes/auth/error/+page.marko"
+    import { safeRedirect } from "@rttnd/gau";
+
+    <const/params=$global.url.searchParams>
+    <const/code=params.get("code")>
+
+    <h1>Could not sign you in</h1>
+    <p>${params.get("message")}</p>
+    <if=code>
+      <p><code>${code}</code></p>
+    </if>
+    <a href=safeRedirect(params.get("redirect") ?? "/")>Go back</a>
+    ```
+  </TabItem>
+  <TabItem label="Astro">
+    ```astro title="src/pages/auth/error.astro"
+    ---
+    import { safeRedirect } from '@rttnd/gau'
+
+    export const prerender = false
+
+    const { searchParams } = Astro.url
+    const code = searchParams.get('code')
+    const message = searchParams.get('message')
+    const back = safeRedirect(searchParams.get('redirect') ?? '/')
+    ---
+
+    <h1>Could not sign you in</h1>
+    <p>{message}</p>
+    {code && <p><code>{code}</code></p>}
+    <a href={back}>Go back</a>
+    ```
+  </TabItem>
+  <TabItem label="Bun.serve">
+    Add this handler to `routes` as `'/auth/error': errorPage`:
+
+    ```ts title="src/index.ts"
+    import { safeRedirect } from '@rttnd/gau'
+
+    function errorPage(request: Request) {
+      const { searchParams } = new URL(request.url)
+      const code = searchParams.get('code') ?? ''
+      const message = searchParams.get('message') ?? ''
+      const back = safeRedirect(searchParams.get('redirect') ?? '/')
+
+      return new Response(`<h1>Could not sign you in</h1>
+        <p>${Bun.escapeHTML(message)}</p>
+        <p><code>${Bun.escapeHTML(code)}</code></p>
+        <a href="${Bun.escapeHTML(back)}">Go back</a>`, {
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      })
+    }
+    ```
+  </TabItem>
+  <TabItem label="Elysia">
+    Add this handler to your app with `.get('/auth/error', errorPage)`:
+
+    ```ts title="src/index.ts"
+    import { safeRedirect } from '@rttnd/gau'
+
+    function errorPage({ request }: { request: Request }) {
+      const { searchParams } = new URL(request.url)
+      const code = searchParams.get('code') ?? ''
+      const message = searchParams.get('message') ?? ''
+      const back = safeRedirect(searchParams.get('redirect') ?? '/')
+
+      return new Response(`<h1>Could not sign you in</h1>
+        <p>${Bun.escapeHTML(message)}</p>
+        <p><code>${Bun.escapeHTML(code)}</code></p>
+        <a href="${Bun.escapeHTML(back)}">Go back</a>`, {
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      })
+    }
+    ```
   </TabItem>
 </Tabs>
 
-## Handling Errors in Client Code
+## Handling errors in client code
 
-When making API calls, errors are returned as JSON:
+The client helpers throw `GauClientError`. Import it, and `ErrorCodes`, from your framework's client package:
+
+<Tabs syncKey="framework">
+  <TabItem label="SvelteKit">
+    ```ts
+    import { ErrorCodes, GauClientError, useAuth } from '@rttnd/gau/client/svelte'
+
+    const auth = useAuth()
+    ```
+  </TabItem>
+  <TabItem label="Solid">
+    ```ts
+    import { ErrorCodes, GauClientError, useAuth } from '@rttnd/gau/client/solid'
+
+    const auth = useAuth()
+    ```
+  </TabItem>
+  <TabItem label="Marko">
+    ```marko
+    import { ErrorCodes, GauClientError } from "@rttnd/gau/client/marko";
+    import GauAuth from "@rttnd/gau/client/marko/Auth.marko";
+
+    <GauAuth/auth session=$global.data.session/>
+    ```
+  </TabItem>
+  <TabItem label="Astro">
+    In a browser script, use the vanilla client. In an island, import from the Svelte or Solid client as in those tabs.
+
+    ```ts
+    import { createAuthClient, ErrorCodes, GauClientError } from '@rttnd/gau/client/vanilla'
+
+    const auth = createAuthClient({ baseUrl: '/api/auth' })
+    ```
+  </TabItem>
+  <TabItem label="Vanilla">
+    ```ts
+    import { createAuthClient, ErrorCodes, GauClientError } from '@rttnd/gau/client/vanilla'
+
+    const auth = createAuthClient({ baseUrl: '/api/auth' })
+    ```
+  </TabItem>
+  <TabItem label="Bun.serve">
+    Use the [vanilla client](/integrations/vanilla/) in the browser, as in the Vanilla tab.
+  </TabItem>
+  <TabItem label="Elysia">
+    Use the [vanilla client](/integrations/vanilla/) in the browser, as in the Vanilla tab.
+  </TabItem>
+</Tabs>
+
+Then catch the error where you call the helper:
+
+```ts
+try {
+  await auth.unlinkAccount('github')
+}
+catch (error) {
+  if (error instanceof GauClientError && error.code === ErrorCodes.CANNOT_UNLINK_LAST_ACCOUNT)
+    alert('Link another sign-in method before you remove this one.')
+  else
+    throw error
+}
+```
+
+If you call gau's routes with `fetch` yourself, read the JSON body:
 
 ```ts
 const response = await fetch('/api/auth/session')
-const data = await response.json()
-
-if ('error' in data) {
-  console.error('Error:', data.code, data.error)
-  // data.code is the error code (e.g., 'UNAUTHORIZED')
-  // data.error is the human-readable message
+if (!response.ok) {
+  const { error } = await response.json()
+  console.error(error.code, error.message)
 }
 ```
 
-### Checking for Specific Errors
+## Throwing GauError
+
+Code that runs inside gau's routes, such as plugin routes, can throw `GauError` to return an error with a code:
 
 ```ts
-import { ErrorCodes } from '@rttnd/gau'
+import { ErrorCodes, GauError } from '@rttnd/gau'
 
-if (data.code === ErrorCodes.UNAUTHORIZED) {
-  // Redirect to login
-}
+// The default message and status for the code
+throw new GauError(ErrorCodes.UNAUTHORIZED)
 
-if (data.code === ErrorCodes.ACCOUNT_ALREADY_LINKED) {
-  // Show "account already linked" message
-}
+// A custom message, which is sent to the client
+throw new GauError(ErrorCodes.FORBIDDEN, 'Only admins can do this.')
+
+// Options: status, redirectUrl, and cause (never sent to the client)
+throw new GauError(ErrorCodes.INVALID_REQUEST, { status: 422, cause: originalError })
 ```
 
-## Error Codes Reference
+Only use messages that are safe to show to users. A `status` outside 400–599 is ignored.
 
-### OAuth Flow Errors
-
-| Code | Default Message | Status |
-|------|-----------------|--------|
-| `CSRF_INVALID` | Invalid CSRF token | 403 |
-| `PKCE_MISSING` | Missing PKCE code verifier | 400 |
-| `PKCE_CHALLENGE_MISSING` | Missing PKCE challenge | 400 |
-| `OAUTH_CANCELLED` | Authentication was cancelled | 200 |
-| `PROVIDER_NOT_FOUND` | Provider not found | 400 |
-| `AUTHORIZATION_URL_FAILED` | Could not create authorization URL | 500 |
-
-### Account/User Errors
-
-| Code | Default Message | Status |
-|------|-----------------|--------|
-| `USER_NOT_FOUND` | User not found | 404 |
-| `USER_CREATE_FAILED` | Failed to create user | 500 |
-| `ACCOUNT_ALREADY_LINKED` | Account already linked to another user | 409 |
-| `ACCOUNT_LINK_FAILED` | Failed to link account | 500 |
-| `ACCOUNT_NOT_LINKED` | Account not linked | 400 |
-| `CANNOT_UNLINK_LAST_ACCOUNT` | Cannot unlink the last account | 400 |
-| `EMAIL_ALREADY_EXISTS` | An account with this email already exists | 409 |
-| `EMAIL_MISMATCH` | Email mismatch between existing account and provider | 400 |
-| `LINKING_NOT_ALLOWED` | Linking not allowed | 403 |
-| `LINK_ONLY_PROVIDER` | Sign-in with this provider is disabled... | 400 |
-
-### Session/Auth Errors
-
-| Code | Default Message | Status |
-|------|-----------------|--------|
-| `UNAUTHORIZED` | Unauthorized | 401 |
-| `FORBIDDEN` | Forbidden | 403 |
-| `SESSION_INVALID` | Invalid session | 400 |
-| `SESSION_VALIDATION_FAILED` | Failed to validate session | 500 |
-
-### Token Errors
-
-| Code | Default Message | Status |
-|------|-----------------|--------|
-| `TOKEN_INVALID` | Invalid token | 400 |
-| `TOKEN_EXPIRED` | Token expired | 400 |
-| `CODE_VERIFIER_INVALID` | Invalid code verifier | 400 |
-
-### Request Errors
-
-| Code | Default Message | Status |
-|------|-----------------|--------|
-| `NOT_FOUND` | Not found | 404 |
-| `METHOD_NOT_ALLOWED` | Method not allowed | 405 |
-| `INVALID_REQUEST` | Invalid request | 400 |
-| `INVALID_REDIRECT_URL` | Invalid redirect URL | 400 |
-| `UNTRUSTED_HOST` | Untrusted redirect host | 400 |
-| `UNKNOWN_PROFILE` | Unknown profile | 400 |
-
-### Internal Errors
-
-| Code | Default Message | Status |
-|------|-----------------|--------|
-| `INTERNAL_ERROR` | An unexpected error occurred | 500 |
-
-## Disabling Error Redirect
-
-If you prefer gau's built-in styled error pages instead of redirecting, set `errorRedirect` to `undefined`:
+Plugin routes can also use their own codes, which reach the client as `GauClientError.code`. Give them a message, since there is no default one:
 
 ```ts
-const auth = createAuth({
-  errorRedirect: undefined, // Use gau's built-in error pages
-})
+throw new GauError('INVITE_EXPIRED', 'This invite has expired.', { status: 410 })
 ```
+
+## Error codes
+
+`ErrorCodes` from `@rttnd/gau` holds every code. These are the server codes with their default status and message. Some routes use a different status or a more specific message for the same code.
+
+| Code | Status | Default message |
+| --- | --- | --- |
+| `EMAIL_VERIFICATION_INVALID` | 400 | The code or link is invalid or has expired. Request a new email. |
+| `EMAIL_RATE_LIMITED` | 429 | Too many requests. Try again later. |
+| `EMAIL_SEND_FAILED` | 502 | Could not send the email. Try again later. |
+| `EMAIL_BROWSER_MISMATCH` | 400 | Open this link in the browser where you requested it, or enter the code there. |
+| `CSRF_INVALID` | 403 | Invalid CSRF token |
+| `PKCE_MISSING` | 400 | Missing PKCE code verifier |
+| `PKCE_CHALLENGE_MISSING` | 400 | Missing PKCE challenge |
+| `OAUTH_CANCELLED` | 400 | Authentication was cancelled |
+| `PROVIDER_NOT_FOUND` | 400 | Provider not found |
+| `AUTHORIZATION_URL_FAILED` | 500 | Could not create authorization URL |
+| `USER_NOT_FOUND` | 400 | User not found |
+| `USER_CREATE_FAILED` | 500 | Failed to create user |
+| `ACCOUNT_ALREADY_LINKED` | 409 | Account already linked to another user |
+| `ACCOUNT_LINK_FAILED` | 500 | Failed to link account |
+| `ACCOUNT_NOT_LINKED` | 400 | Account not linked |
+| `CANNOT_UNLINK_LAST_ACCOUNT` | 400 | Cannot unlink the last account |
+| `CANNOT_UNLINK_LAST_LOGIN` | 400 | Cannot unlink the last usable sign-in account |
+| `CANNOT_UNLINK_REQUIRED_PROVIDER` | 400 | Cannot unlink a required provider |
+| `EMAIL_ALREADY_EXISTS` | 409 | An account with this email already exists |
+| `EMAIL_MISMATCH` | 400 | Email mismatch between existing account and provider |
+| `LINKING_NOT_ALLOWED` | 403 | Linking not allowed |
+| `AUTH_HOOK_FAILED` | 403 | Sign-in or account linking was refused by the application. |
+| `LINK_ONLY_PROVIDER` | 400 | Sign-in with this provider is disabled. Please link it to an existing account. |
+| `UNAUTHORIZED` | 401 | Unauthorized |
+| `FORBIDDEN` | 403 | Forbidden |
+| `SESSION_INVALID` | 401 | Invalid session |
+| `SESSION_VALIDATION_FAILED` | 500 | Failed to validate session |
+| `TOKEN_INVALID` | 400 | Invalid token |
+| `TOKEN_EXPIRED` | 400 | Token expired |
+| `CODE_VERIFIER_INVALID` | 400 | Invalid code verifier |
+| `NOT_FOUND` | 404 | Not found |
+| `METHOD_NOT_ALLOWED` | 405 | Method not allowed |
+| `PAYLOAD_TOO_LARGE` | 413 | Request body is too large |
+| `INVALID_REQUEST` | 400 | Invalid request |
+| `INVALID_REDIRECT_URL` | 400 | Invalid redirect URL |
+| `UNTRUSTED_HOST` | 400 | Untrusted redirect host |
+| `INTERNAL_ERROR` | 500 | An unexpected error occurred |
+| `IMPERSONATION_NOT_ALLOWED` | 403 | You are not allowed to impersonate users |
+| `IMPERSONATION_TARGET_PROTECTED` | 403 | Cannot impersonate users with protected roles |
+
+The client helpers add these codes for failures that don't come from a gau error response:
+
+| Code | Message |
+| --- | --- |
+| `NETWORK_ERROR` | Cannot reach the auth server. |
+| `HTTP_ERROR` | The auth server returned an error. |
+| `INVALID_RESPONSE` | The auth server returned an invalid response. |
+| `INVALID_SESSION` | The auth server did not return a valid session. |
+| `INVALID_PROOF` | The sign-in request expired. Start sign-in again. |
+| `TOKEN_STORAGE_FAILED` | Could not access session token storage. |
+| `CLIENT_FLOW_FAILED` | Could not complete the auth action. |

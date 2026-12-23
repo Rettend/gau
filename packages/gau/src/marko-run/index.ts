@@ -1,12 +1,19 @@
-import type { CreateAuthOptions } from '../core'
-import type { AuthInstance } from '../core/serverSession'
-import type { AuthProvider } from '../core/providers'
-import { DEV } from 'esm-env'
+import type { Auth } from '../core/createAuth'
+import type { GauWebLocals } from '../core/webAuth'
 import { createWebAuth } from '../core/webAuth'
 
-/** Use handle in Run.GET/POST/OPTIONS and pass session promises through next(data). */
-export function MarkoRunAuth<const TProviders extends AuthProvider[]>(
-  auth: CreateAuthOptions<TProviders> | AuthInstance<TProviders>,
-) {
-  return createWebAuth(auth, { development: DEV })
+export type GauMarkoRunLocals<TAuth = unknown> = GauWebLocals<TAuth>
+
+/** Use middleware with Run.ALL, and pass only client-safe session data to next(data). */
+export function MarkoRunAuth<TAuth extends Auth>(auth: TAuth) {
+  const web = createWebAuth(auth)
+  const handler = (ctx: { request: Request }) => web.handle(ctx.request)
+
+  // Marko brands the type of the response from next().
+  function middleware(ctx: { request: Request }, next: () => unknown): Promise<Response> {
+    web.attach(ctx, ctx.request)
+    return web.refresh(ctx.request, next as () => Promise<Response>)
+  }
+
+  return { ...web, GET: handler, POST: handler, OPTIONS: handler, middleware }
 }

@@ -1,0 +1,50 @@
+[package]
+name = "gau-client"
+version = "0.1.0"
+description = "Native Rust client for Gau authentication servers"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/Rettend/gau"
+keywords = ["auth", "oauth", "pkce", "session", "client"]
+categories = ["authentication", "web-programming::http-client"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+open = ["dep:open"]
+keyring = ["dep:keyring"]
+
+[dependencies]
+base64 = "0.22"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+httparse = "1"
+open = { version = "5", optional = true }
+rand = "0.8"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+subtle = "2.6"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "time"] }
+url = "2"
+zeroize = "1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+webpki-root-certs = "1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6", optional = true, features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", optional = true, features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", optional = true, features = ["sync-secret-service", "crypto-rust"] }
+
+[dev-dependencies]
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt"] }
+wiremock = "0.6"

@@ -1,115 +1,44 @@
-import type { OAuthProviderConfig, RefreshedTokens } from './index'
-import { CodeChallengeMethod, generateCodeVerifier, generateState, OAuth2Client } from 'arctic'
+import type { OAuthTokens } from './index'
+import { ErrorCodes, GauError } from '../core/errors'
 
-export function createOAuthUris() {
-  const state = generateState()
-  const codeVerifier = generateCodeVerifier()
-
-  return {
-    state,
-    codeVerifier,
-  }
-}
-
-export function createOAuthClientResolver(config: Pick<OAuthProviderConfig, 'clientId' | 'clientSecret' | 'redirectUri'>) {
-  const defaultClient = new OAuth2Client(config.clientId, config.clientSecret, config.redirectUri ?? null)
-
-  return (redirectUri?: string) => {
-    if (!redirectUri || redirectUri === config.redirectUri)
-      return defaultClient
-
-    return new OAuth2Client(config.clientId, config.clientSecret, redirectUri)
-  }
-}
-
-export function mergeOAuthParams(configParams?: Record<string, string>, optionParams?: Record<string, string>) {
-  return { ...(configParams ?? {}), ...(optionParams ?? {}) }
-}
-
-export function applyOAuthParams(url: URL, params?: Record<string, string>, omitKeys: string[] = []) {
-  const omitted = new Set(omitKeys)
-
-  for (const [key, value] of Object.entries(params ?? {})) {
-    if (!omitted.has(key) && value != null)
-      url.searchParams.set(key, String(value))
-  }
-
-  return url
-}
-
-export async function createOAuthAuthorizationUrl(options: {
-  client: OAuth2Client
-  authorizationUrl: string
-  state: string
-  codeVerifier: string
-  scopes: string[]
-  configParams?: Record<string, string>
-  params?: Record<string, string>
-  extraParams?: Record<string, string>
-  omitParamKeys?: string[]
-}) {
-  const url = await options.client.createAuthorizationURLWithPKCE(
-    options.authorizationUrl,
-    options.state,
-    CodeChallengeMethod.S256,
-    options.codeVerifier,
-    options.scopes,
-  )
-
-  applyOAuthParams(url, mergeOAuthParams(options.configParams, options.params), options.omitParamKeys)
-  applyOAuthParams(url, options.extraParams)
-
-  return url
-}
-
-export function normalizeRefreshedTokens(tokens: Record<string, any>, refreshToken: string): RefreshedTokens {
-  const expiresIn = typeof tokens.expires_in === 'number'
-    ? tokens.expires_in
-    : typeof tokens.expires_in === 'string'
-      ? Number(tokens.expires_in)
-      : undefined
-  const expiresAt = Number.isFinite(expiresIn)
-    ? Math.floor(Date.now() / 1000) + Math.floor(expiresIn as number)
-    : null
-
-  return {
-    accessToken: tokens.access_token,
-    refreshToken: tokens.refresh_token ?? refreshToken,
-    expiresAt,
-    idToken: tokens.id_token ?? null,
-    tokenType: tokens.token_type ?? null,
-    scope: tokens.scope ?? null,
-  }
-}
-
-export async function refreshOAuthAccessToken(options: {
-  tokenUrl: string
-  clientId: string
-  clientSecret: string
-  refreshToken: string
-  scopes?: string[]
-}) {
-  const body = new URLSearchParams({
-    client_id: options.clientId,
-    client_secret: options.clientSecret,
-    grant_type: 'refresh_token',
-    refresh_token: options.refreshToken,
-  })
-
-  if (options.scopes?.length)
-    body.set('scope', options.scopes.join(' '))
-
-  const response = await fetch(options.tokenUrl, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body,
-  })
-  const json = await response.json() as Record<string, any>
-
+/** Reads a profile response. A failed status or a body that is not a JSON object is refused without echoing the body. */
+export async function fetchProfileJson(response: Response): Promise<Record<string, unknown>> {
   if (!response.ok)
-    throw json
+    throw new GauError(ErrorCodes.TOKEN_INVALID, { cause: new Error(`Profile request failed with status ${response.status}`) })
+  const data: unknown = await response.json().catch(() => null)
+  if (!data || typeof data !== 'object' || Array.isArray(data))
+    throw new GauError(ErrorCodes.TOKEN_INVALID, { cause: new Error('Profile response was not a JSON object') })
+  return data as Record<string, unknown>
+}
 
-  return normalizeRefreshedTokens(json, options.refreshToken)
+/** True for a usable provider account ID. A string that spells a missing value is never an ID. */
+export function isProviderSubject(value: unknown): value is string {
+  if (typeof value !== 'string')
+    return false
+  const id = value.trim().toLowerCase()
+  return id !== '' && id !== 'undefined' && id !== 'null'
+}
+
+/** Returns the provider account ID from a profile, or throws. `integer` accepts a whole-number ID and converts it to a string. */
+export function requireSubject(value: unknown, type: 'string' | 'integer' = 'string'): string {
+  const subject = type === 'integer'
+    ? typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? String(value) : undefined
+    : value
+  if (!isProviderSubject(subject))
+    throw new GauError(ErrorCodes.TOKEN_INVALID, { cause: new Error('Profile response did not contain an account ID') })
+  return subject
+}
+
+/** Reads a token endpoint response. `expires_in` becomes an expiry in epoch seconds. */
+export function toOAuthTokens(data: Record<string, unknown>): OAuthTokens {
+  const expiresIn = typeof data.expires_in === 'number' || typeof data.expires_in === 'string' ? Number(data.expires_in) : Number.NaN
+  const text = (value: unknown) => typeof value === 'string' && value ? value : null
+  return {
+    accessToken: text(data.access_token),
+    refreshToken: text(data.refresh_token),
+    expiresAt: Number.isFinite(expiresIn) ? Math.floor(Date.now() / 1000) + Math.floor(expiresIn) : null,
+    idToken: text(data.id_token),
+    tokenType: text(data.token_type),
+    scope: text(data.scope),
+  }
 }

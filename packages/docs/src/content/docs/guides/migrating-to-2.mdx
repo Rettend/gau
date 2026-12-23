@@ -1,0 +1,550 @@
+---
+title: Migrating to 2.0
+description: Update a gau 1.x application to gau 2.0.
+---
+
+import { Aside, Tabs, TabItem } from '@/components'
+
+This guide takes an app from gau 1.7 to 2.0. The changes that most apps need come first in each section.
+
+<Aside type="caution">
+  Everyone has to sign in again after you deploy 2.0. No 1.x session carries over, whichever algorithm you use and whether or not you keep your secret.
+</Aside>
+
+## Before you start
+
+1. Back up your database, and try the upgrade on a copy of it first.
+2. Check your versions. The Drizzle adapter needs `drizzle-orm` `1.0.0-rc.4` or later. If you are on Drizzle 0.x, [upgrade it first](/adapters/drizzle/#upgrading-from-drizzle-0x). The Solid integration needs `solid-js` and `@solidjs/web` 2.0.3 or later, and `@solidjs/router` 2.0.1 or later. Solid 1 and SolidStart 1 aren't supported.
+3. If people have a desktop or mobile version of your app installed, read [Apps that are already installed](#apps-that-are-already-installed) before you deploy the server.
+4. Choose a quiet time to deploy. These also stop working when 2.0 goes live:
+   - OAuth sign-ins that are in progress
+   - sign-in codes and links that were already emailed
+   - tokens your app made with `auth.signJWT`, such as invite links, which you have to issue again
+
+Then upgrade `@rttnd/gau` and update the imports:
+
+| 1.x | 2.0 |
+| --- | --- |
+| `@rttnd/gau/core` | `@rttnd/gau` |
+| `@rttnd/gau/solidstart`, `@rttnd/gau/solid2` | `@rttnd/gau/solid` |
+| `@rttnd/gau/client/solid2` | `@rttnd/gau/client/solid` |
+| `Protected` from the Solid client | `@rttnd/gau/client/solid/Protected` |
+| `createChatGPT` from `@rttnd/gau/runtimes/tauri` | [`@rttnd/gau-chatgpt`](#chatgpt-plugin) |
+| `AuthClientError` | `GauClientError` |
+| `AuthError` | `GauConfigError` |
+| `GauSolid2Locals` | `GauSolidLocals` |
+
+The `@rttnd/gau/jwt` and `@rttnd/gau/cli` entry points are gone. The `gau` command still works.
+
+## Database
+
+These steps are for tables you created with 1.x. Keep your tables and column names. [`gauSchema()`](/adapters/drizzle/#the-tables) is for new databases, and its PostgreSQL version uses `uuid` IDs.
+
+The examples use tables named `users` and `accounts` with snake case columns. Replace the names with yours.
+
+### 1. Add the column and the table
+
+You can do this at any time before you deploy, because 1.x keeps working with it. Skip the `verification` table if you already have one with these columns.
+
+<Tabs syncKey="db">
+  <TabItem label="SQLite">
+    ```sql
+    ALTER TABLE users ADD COLUMN session_version integer NOT NULL DEFAULT 0;
+
+    CREATE TABLE verification (
+      id text PRIMARY KEY NOT NULL,
+      value text NOT NULL,
+      expires_at integer NOT NULL,
+      version integer NOT NULL
+    );
+    CREATE INDEX verification_expires_at_idx ON verification (expires_at);
+    ```
+  </TabItem>
+  <TabItem label="PostgreSQL">
+    ```sql
+    ALTER TABLE users ADD COLUMN session_version integer NOT NULL DEFAULT 0;
+
+    CREATE TABLE verification (
+      id text PRIMARY KEY,
+      value text NOT NULL,
+      expires_at bigint NOT NULL,
+      version integer NOT NULL
+    );
+    CREATE INDEX verification_expires_at_idx ON verification (expires_at);
+    ```
+  </TabItem>
+</Tabs>
+
+Both are required in 2.0.
+
+### 2. Find duplicates
+
+2.0 allows one user per email address, ignoring case and surrounding spaces, and one account per provider for each user. An address also can't be one user's email and another user's `email` account. These queries work in both databases and should return no rows:
+
+```sql
+SELECT lower(trim(email)) AS address, count(*) AS users
+FROM users
+WHERE email IS NOT NULL
+GROUP BY lower(trim(email))
+HAVING count(*) > 1;
+
+SELECT user_id, provider, count(*) AS accounts
+FROM accounts
+GROUP BY user_id, provider
+HAVING count(*) > 1;
+
+SELECT accounts.provider_account_id AS address, accounts.user_id AS account_user, users.id AS email_user
+FROM accounts
+JOIN users ON lower(trim(users.email)) = lower(trim(accounts.provider_account_id))
+WHERE accounts.provider = 'email' AND users.id <> accounts.user_id;
+```
+
+If the first query returns a row:
+
+- For an empty address, set `email` to `NULL`.
+- For a real address, ask its owner which user to keep. Clear the email of the other user, or merge the two in your own tables first.
+
+If the second query returns a row, ask the user which account to keep and delete the other one by its exact `provider` and `provider_account_id`. The user can no longer sign in with the deleted account.
+
+If the third query returns a row, ask the owner of the address which of the two users to keep it on. Then set `email` to `NULL` for `email_user`, or delete the `email` account of `account_user`.
+
+Also delete accounts without a valid `provider_account_id`, such as a blank one. 2.0 doesn't use them, and their owners can link the provider again.
+
+If you use email sign-in, also list the users whose address isn't verified and who have no `email` account for it. This query can return rows:
+
+```sql
+SELECT users.id, users.email
+FROM users
+LEFT JOIN accounts ON accounts.user_id = users.id
+  AND accounts.provider = 'email'
+  AND lower(trim(accounts.provider_account_id)) = lower(trim(users.email))
+WHERE users.email IS NOT NULL
+  AND users.email_verified IS NOT TRUE
+  AND accounts.user_id IS NULL;
+```
+
+These users can't sign in with an email code yet. They sign in with their existing provider instead. If that provider verifies the address, email codes work after that. Otherwise, if they should also use email codes, let them [link accounts](/guides/account-linking/#link-and-unlink-from-your-app) in your app.
+
+### 3. Add the unique indexes
+
+Run this right before you deploy 2.0. While 1.x is still running, these indexes make it fail when a user links a second account of the same provider, or when someone signs up with an address that differs only in case from an existing one.
+
+```sql
+CREATE UNIQUE INDEX users_normalized_email_idx ON users (lower(trim(email)));
+CREATE UNIQUE INDEX accounts_user_id_provider_idx ON accounts (user_id, provider);
+```
+
+You can then drop an index on `accounts (user_id)` alone. A unique index you already have on `email` can stay. You don't have to rewrite stored addresses in lowercase.
+
+### 4. Update the Drizzle schema
+
+Add the same column, table and indexes to your schema file, so that Drizzle Kit doesn't remove them later. This is the SQLite version, with the parts that change:
+
+```ts title="schema.ts"
+export const Users = snakeCase.table('users', {
+  // your existing columns
+  sessionVersion: integer().notNull().default(0),
+}, users => [
+  uniqueIndex('users_normalized_email_idx').on(sql`lower(trim(${users.email}))`),
+])
+
+export const Accounts = snakeCase.table('accounts', {
+  // your existing columns
+}, accounts => [
+  primaryKey({ columns: [accounts.provider, accounts.providerAccountId] }),
+  uniqueIndex('accounts_user_id_provider_idx').on(accounts.userId, accounts.provider),
+])
+
+export const Verification = snakeCase.table('verification', {
+  id: text().primaryKey(),
+  value: text().notNull(),
+  expiresAt: integer().notNull(),
+  version: integer().notNull(),
+}, verification => [
+  index('verification_expires_at_idx').on(verification.expiresAt),
+])
+```
+
+Without `sessionVersion`, `DrizzleAdapter` has a type error. For a SQLite schema, it says that your database isn't assignable to `PostgresDatabase`.
+
+In PostgreSQL, use `bigint({ mode: 'number' })` for the verification table's `expiresAt`. The accounts table no longer needs `sessionState`, and you can leave the column in place. See [Define the tables yourself](/adapters/drizzle/#define-the-tables-yourself) for every field gau uses.
+
+If you let Drizzle Kit generate the migration, split it so that the indexes run last.
+
+## Configuration
+
+This example shows the options that most apps change:
+
+```ts
+// 1.x
+export const auth = createAuth({
+  adapter: DrizzleAdapter(db, Users, Accounts, Verification),
+  providers: [/* ... */],
+  jwt: { secret: process.env.AUTH_SECRET, ttl: 1209600 },
+  trustHosts: ['app.example.com', 'tauri.localhost'],
+  cors: { allowedOrigins: ['https://app.example.com', 'http://tauri.localhost'] },
+  autoLink: 'verifiedEmail',
+  roles: { defaultRole: 'user', adminRoles: ['admin'] },
+  onError: ({ error }) => console.error(error),
+})
+```
+
+```ts
+// 2.0
+import { roles } from '@rttnd/gau/plugins/roles'
+
+export const auth = createAuth({
+  adapter: DrizzleAdapter(db, { users: Users, accounts: Accounts, verification: Verification }),
+  providers: [/* ... */],
+  baseURL: 'https://example.com',
+  jwt: { algorithm: 'ES256', secret: process.env.AUTH_SECRET! },
+  session: { ttl: 1209600 },
+  trustedOrigins: ['https://app.example.com', 'http://tauri.localhost'],
+  plugins: [roles({ defaultRole: 'user', adminRoles: ['admin'] })],
+  hooks: {
+    onError({ error }) {
+      console.error(error)
+    },
+  },
+})
+```
+
+### Secret
+
+`createAuth` throws if `jwt.secret` is missing.
+
+The default algorithm is now `HS256`. In 1.x it was `ES256`, so if you never set `jwt.algorithm`, your secret is an ES256 key. Keep it and set `algorithm: 'ES256'`.
+
+You can also switch to `HS256` with a new secret from `bunx gau secret`. It must be at least 32 bytes. Don't replace the secret if your app also uses it to encrypt or sign its own data, because that data becomes unreadable.
+
+`bunx gau secret` now prints an HS256 secret. Add `--es256` for an ES256 key.
+
+### Origins and redirects
+
+- `trustedOrigins` replaces `trustHosts` and `cors.allowedOrigins`. Write full origins with the scheme. There is no `'all'` value, so if you used it or relied on the default CORS setting, list every other origin that calls your auth routes. The origin of `baseURL` is always trusted.
+- Once `baseURL` is set, people can sign in only at that origin. If your app is also reachable at another address, such as `www.` or `workers.dev`, redirect it to the one in `baseURL` before you deploy.
+- In development, `http://localhost` and `http://127.0.0.1` are trusted on any port, so leave them out. Outside development, a plain HTTP origin other than `http://tauri.localhost` throws at startup. This includes tests that run with `NODE_ENV=test`. Pass `development: true` there if you need such an origin.
+- If a Tauri or mobile app signs in through a deep link, add its scheme, such as `redirectSchemes: ['myapp:']`. If a desktop or command-line app waits for the sign-in on a local port, set `allowLoopbackRedirects: true`.
+- `cors` is now only `true` or `false`.
+- Cookies are now `SameSite=Lax` by default. If a front end on another site uses the session cookie, set `cookies: { sameSite: 'none' }` and list its origin in `trustedOrigins`.
+- The session cookie has a new name. If your code or your tests read it, use `cookieName(auth, 'session')`.
+
+### Other options
+
+| 1.x | 2.0 |
+| --- | --- |
+| `jwt.ttl` | `session.ttl` |
+| Threshold passed to the refresh middleware | [`session.refresh`](/guides/configuration/#sessionrefresh), half of the session's lifetime by default. Without a threshold, 1.x refreshed on every request. Set `refresh: { threshold: 0 }` to keep that |
+| `autoLink: 'verifiedEmail'` | Remove it, this is the default |
+| `autoLink: false` | `linking: { byVerifiedEmail: false }` |
+| `autoLink: 'always'` | Removed |
+| `allowDifferentEmails`, `updateUserInfoOnLink` | The same names under `linking` |
+| `impersonation` | [`impersonation()` plugin](#roles-and-impersonation) |
+| `profiles` | [A second provider with its own `id`](#profiles) |
+| A changed `adapter.createUser` that sets user IDs | [`generateUserId`](/guides/configuration/#generateuserid) |
+| `/auth/error` as the default error page in SvelteKit and SolidStart | `errorRedirect: '/auth/error'` |
+
+`development` is on in a development build, such as a Vite dev server. On a plain Bun or Node server it is on only with `NODE_ENV=development`.
+
+`createHandler` and the framework functions need the real `auth` object. If you create `auth` on first use behind a `Proxy`, pass them the object that `createAuth` returned.
+
+### Roles and impersonation
+
+Both are now plugins, with the same options except `impersonation.enabled`. Put `roles()` first:
+
+```ts
+plugins: [
+  roles({ defaultRole: 'user' }),
+  impersonation({ maxTTL: 1800 }),
+],
+```
+
+1.x gave every new user the role `user`, even without the `roles` option. In 2.0, new users have no role and `session.user.isAdmin` doesn't exist unless you add the `roles` plugin.
+
+`resolveOnCreate` can now be async, and an error thrown in it refuses the sign-in. To start and end impersonation from the browser, add the [client plugin](/advanced/user-impersonation/#start-and-end-from-the-browser). `isImpersonating` moved to `@rttnd/gau/plugins/impersonation/client`.
+
+### Hooks
+
+`onOAuthExchange`, `mapExternalProfile`, `onBeforeLinkAccount`, `onAfterLinkAccount` and `onError` move under `hooks`. Check each hook you use:
+
+- `tokens` is now a plain object: `tokens.accessToken()` becomes `tokens.accessToken`. Any field can be missing, and email sign-ins have no `tokens`.
+- `onBeforeLinkAccount` and `onAfterLinkAccount` now also run for email sign-ins. In `onBeforeLinkAccount`, a new user has an ID but isn't in the database yet.
+- An error thrown in `onOAuthExchange`, `mapExternalProfile` or `onBeforeLinkAccount` refuses the sign-in with `AUTH_HOOK_FAILED`. An error in `onAfterLinkAccount` goes to `onError`, and the sign-in continues.
+- `mapExternalProfile` can't change the account ID or mark an email as verified. If your 1.x hook changed the ID, change `provider_account_id` in the accounts table back to the provider's own ID when you add the unique indexes.
+
+2.0 also adds [`onBeforeSignIn`, `onCreateUser`, `onSignIn` and `onSignOut`](/guides/hooks/).
+
+## Providers
+
+Rename `scope` to `scopes`. The callback URLs and stored account IDs of the built-in providers stay the same.
+
+- **Email:** outside development, set `baseURL`, and set either `rateLimit.getClientAddress` or `rateLimit.total` in `Email()`. `total` no longer has a default. See [Email](/providers/email/).
+- **Google:** see [when the email counts as verified](/providers/google/#email-and-tokens).
+- **Microsoft:** the profile comes from the ID token, so `raw` holds its claims and new users get no avatar. Custom `scopes` must include `openid` and `profile`. Add `User.Read` if your app calls Microsoft Graph. See [when the email counts as verified](/providers/microsoft/#when-the-email-counts-as-verified).
+
+See [when accounts are linked by email](/guides/account-linking/#automatic-linking). When 2.0 doesn't link them, the user gets `EMAIL_ALREADY_EXISTS`, and can sign in the way they did before and link the provider from there. This applies to email codes too: a user whose stored address isn't verified, and who has no `email` account for it, gets this error even with a correct code. [Step 2](#2-find-duplicates) lists these users. If the address is unverified and belongs to nobody, the new user has no email, so your app must handle `user.email` being `null`.
+
+### Profiles
+
+Replace each entry in `profiles` with another provider that has its own `id`:
+
+```ts
+// 1.x
+providers: [Microsoft({ clientId, clientSecret })],
+profiles: {
+  microsoft: { xbox: { scopes: ['XboxLive.signin', 'offline_access'], linkOnly: true } },
+},
+```
+
+```ts
+// 2.0
+providers: [
+  Microsoft({ clientId, clientSecret }),
+  Microsoft({
+    id: 'xbox',
+    clientId,
+    clientSecret,
+    scopes: ['openid', 'profile', 'XboxLive.signin', 'offline_access'],
+    linkOnly: true,
+  }),
+],
+```
+
+Use the new ID wherever you passed the profile name, as in `linkAccount('xbox')` or `auth.getAccessToken(userId, 'xbox')`. Register its callback URL, `/api/auth/callback/xbox`, with the provider before you deploy. Accounts linked through a 1.x profile stay under the original provider, so those users have to link again.
+
+## Server code
+
+### Framework setup
+
+Create the integration once from `auth`, and use it for both the routes and the middleware. It refreshes sessions too, so remove the separate refresh middleware. `SvelteKitAuth`, `SolidAuth`, `AstroAuth`, `MarkoRunAuth` and `createWebAuth` accept only the object from `createAuth`. They no longer accept its options or a second argument.
+
+<Tabs syncKey="framework">
+  <TabItem label="SvelteKit">
+    ```ts title="src/hooks.server.ts"
+    // 1.x
+    export const handle = sequence(authHandle, createRefreshHandle(auth, { threshold: 0.5 }))
+    ```
+
+    ```ts title="src/hooks.server.ts"
+    // 2.0
+    export const { handle } = SvelteKitAuth(auth)
+    ```
+  </TabItem>
+  <TabItem label="Solid">
+    ```ts title="src/middleware.ts"
+    // 1.x
+    export default [
+      serverFunctionsMiddleware(auth),
+      authMiddleware(auth),
+      refreshMiddleware(auth, { threshold: 0.5 }),
+      createAPIHandler(routes),
+    ]
+    ```
+
+    ```ts title="src/middleware.ts"
+    // 2.0
+    export default [
+      SolidAuth(auth).middleware,
+      createAPIHandler(routes),
+    ]
+    ```
+
+    If a Tauri app or another origin calls your server functions, allow it in Solid's own settings instead of `serverFunctionsMiddleware`. Add `allowCredentials: true` only if that front end uses cookies:
+
+    ```ts title="src/server-functions-setup.ts"
+    import { configureServerFunctionsServer } from '@solidjs/web/server-functions/server'
+
+    configureServerFunctionsServer({
+      csrf: { origin: ['tauri://localhost', 'http://tauri.localhost'] },
+    })
+    ```
+
+    Register this file in the Solid Vite plugin with `serverFunctions: { serverSetup: './src/server-functions-setup.ts' }`.
+  </TabItem>
+  <TabItem label="Marko">
+    Replace the `gau.refresh` middleware with `Run.ALL(gau.middleware)`. See [Marko](/integrations/marko/).
+  </TabItem>
+  <TabItem label="Astro">
+    Keep `AstroAuth(auth).onRequest`. Its `refresh` option moves to `session.refresh` in `createAuth`.
+  </TabItem>
+  <TabItem label="Bun.serve">
+    You can keep `createHandler(auth)` for the auth routes. To also read and refresh sessions in your own handlers, use the new `createWebAuth(auth)`. See [Bun.serve](/integrations/bun-serve/).
+  </TabItem>
+  <TabItem label="Elysia">
+    You can keep `createHandler(auth)` for the auth routes. To also read and refresh sessions in your own handlers, use the new `createWebAuth(auth)`. See [Elysia](/integrations/elysia/).
+  </TabItem>
+</Tabs>
+
+### Sessions
+
+`getServerSession()` now returns `null` when nobody is signed in:
+
+```ts
+// 1.x
+const { user } = await locals.getServerSession()
+if (!user) return signIn()
+```
+
+```ts
+// 2.0
+const session = await locals.getServerSession()
+if (!session) return signIn()
+const { user, accounts } = session
+```
+
+`getSession()` still returns an object when signed out, with `user: null`. `providers` now leaves out link-only providers, and the new `linkProviders` lists the ones the user can still link. If you build a signed-out session yourself, use `toClientSession(null, auth)`.
+
+`getSession()` contains only gau's own user fields, the standard claims and what your plugins add. Read your own user columns and session claims from `getServerSession()`, or send them to the browser with a [plugin](/guides/plugins/).
+
+### Methods on `auth`
+
+| 1.x | 2.0 |
+| --- | --- |
+| `auth.getUser(id)` and other database methods | `auth.adapter.getUser(id)` |
+| `auth.unlinkAccount(provider, providerAccountId)` | `auth.unlinkAccount(userId, provider)` |
+| `auth.createSession(userId, data, ttl)` | `auth.issueSession(userId, { data, ttl })`, which returns `token` and `cookies` |
+| `auth.verifyJWT(sessionToken)` | `auth.validateSession(sessionToken)` |
+| `toClientSession(session)` | `toClientSession(session, auth)` |
+| `getSessionTokenFromRequest(request)` | `getSessionTokenFromRequest(request, auth)` |
+
+- `issueSession`, `refreshSession`, `startImpersonation` and `endImpersonation` return `cookies`. Send every entry as its own `Set-Cookie` header, not only `cookie`.
+- `issueSession` throws `USER_NOT_FOUND` if the user doesn't exist, and its `data` can't set `iat`. This can affect tests that use an empty `MemoryAdapter` or backdate sessions. `startImpersonation` throws instead of returning `null` when it refuses.
+- `signJWT` and `verifyJWT` are only for your own tokens. `signJWT` accepts `iss`, `aud`, `sub` and `ttl`.
+- If the database can't be reached, `validateSession` and `refreshSession` throw `SESSION_VALIDATION_FAILED`.
+- `auth.trustHosts` is now `auth.trustedOrigins`, `auth.autoLink` is now `auth.linking.byVerifiedEmail`, and `auth.roles` is gone.
+- To end all sessions of a user, call the new `auth.revokeSessions(userId)`.
+
+### Error responses
+
+If your own code reads error responses from the auth routes, `error` is now an object:
+
+```json
+{ "error": { "code": "FORBIDDEN", "message": "..." } }
+```
+
+Compare `code`, because some messages changed. `GET /session` answers `401` for a session that is no longer valid. The body still includes the signed-out session. The `UNKNOWN_PROFILE` and `IMPERSONATION_DISABLED` codes are gone.
+
+`renderErrorPage`, `renderSuccessPage` and `renderCancelledPage` are gone. To show your own page, set `errorRedirect` or return a response from [`onError`](/guides/error-handling/).
+
+## Client code
+
+These changes apply to every client:
+
+- `signIn` and `linkAccount` open the provider's page and return its URL. If your vanilla client code navigates to the returned URL itself, remove that or pass `{ navigate: false }`.
+- `unlinkAccount` throws a `GauClientError` when it fails, and returns nothing.
+- Replace the `credentials` option with `strategy`. `credentials: 'omit'` becomes `strategy: 'token'`.
+- `getSessionToken`, `storeSessionToken` and `clearSessionToken` need the auth URL, as in `getSessionToken('https://example.com/api/auth')`. Pass the same `baseUrl` as your client. The storage key changed, so don't read it from `localStorage` yourself.
+- If you use `client.fetch` or Solid server functions on an origin other than the one in `baseUrl`, list it in `fetchOrigins`.
+- In the vanilla client, `fetchSession()` is now `refreshSession()`.
+- To end every session of the user, call `signOut({ everywhere: true })`.
+- If your tests mock `GET /session`, add `linkProviders` to the response. It can be an empty array.
+
+Your framework's client also changes:
+
+<Tabs syncKey="framework">
+  <TabItem label="SvelteKit">
+    `createSvelteAuth` accepts the same options as before, except `credentials`. `Protected` and `AuthProvider` keep their import paths.
+  </TabItem>
+  <TabItem label="Solid">
+    `useAuth()` throws when it is used outside `AuthProvider`.
+
+    If your server functions are on another origin, share one client between `AuthProvider` and `configureServerFunctions`:
+
+    ```tsx
+    const client = createAuthClient({
+      baseUrl: 'https://example.com/api/auth',
+      strategy: 'token',
+      scheme: 'myapp',
+    })
+
+    configureServerFunctions({ client, endpoint: 'https://example.com/_server' })
+    ```
+
+    Then render `<AuthProvider client={client}>`.
+  </TabItem>
+  <TabItem label="Marko">
+    For an empty session outside a request, use `createEmptyClientSession` from `@rttnd/gau/client/marko`.
+  </TabItem>
+</Tabs>
+
+## Tauri and Rust
+
+- Set `scheme` on the client. It no longer defaults to `gau`. If you relied on the default, set `scheme: 'gau'` and add `gau:` to `redirectSchemes`, or choose your own scheme and register it with the deep-link plugin.
+- Add the origins of your app to `trustedOrigins`, such as `tauri://localhost` and `http://tauri.localhost`.
+- Register the Rust plugin `tauri-plugin-deep-link`, and allow `deep-link:default` in the app's capabilities. gau now reads deep links from this plugin, so you can remove Rust code that only emits a `deep-link` event to the window. gau includes the JavaScript side.
+- If your tests mock `@tauri-apps/*` modules for gau, use `mockIPC` from `@tauri-apps/api/mocks` instead. To simulate a sign-in callback, add `code` to the `redirectTo` URL that the sign-in opened, because gau ignores links from sign-ins it didn't start.
+- `@rttnd/gau/runtimes/tauri` exports only `isTauri`. Replace `signInWithTauri`, `linkAccountWithTauri`, `startAuthBridge` and `handleTauriDeepLink` with `signIn`, `linkAccount` and `startTauriBridge` on the client.
+- A relative `redirectTo` is ignored in Tauri. Pass a full deep link to return somewhere other than `myapp://oauth/callback`.
+
+See [Tauri](/runtimes/tauri/) for the full setup.
+
+### ChatGPT plugin
+
+The native ChatGPT connection moved to its own packages. Accounts that people saved with the 1.x plugin stay connected.
+
+1. Replace the `tauri-plugin-gau` crate with `tauri-plugin-gau-chatgpt`, and `tauri_plugin_gau::init()` with `tauri_plugin_gau_chatgpt::init()`.
+2. In your capability files, replace `gau:default` with `gau-chatgpt:default`, and remove `allow-chatgpt-ack`.
+3. Install `@rttnd/gau-chatgpt`, and import `createChatGPT`, `ChatGPTError` and the types from it.
+4. If you compare error codes, write them in snake case, such as `network_error` instead of `networkError`.
+
+Requests to `/v1/responses` need `store: false`, `stream: true` and an `input` array. See [ChatGPT](/providers/chatgpt/#tauri-desktop-apps).
+
+### Rust and other native clients
+
+Rust apps can use the new [`gau-client`](/runtimes/rust/) crate. If you wrote your own client:
+
+- Token sign-ins must send a PKCE `code_challenge`, and exchange the returned code at `POST /token`.
+- To link an account, call `GET /link/:provider?redirect=false` with the bearer token, and open the returned URL in the browser. The app gets `linked=<provider>` back and keeps its current session. See [Linking from a native app](/guides/account-linking/#linking-from-a-native-or-bearer-token-app).
+
+### Apps that are already installed
+
+A 1.x app that someone already installed keeps working with a 2.0 server, with these limits:
+
+| In the installed app | With a 2.0 server |
+| --- | --- |
+| Opening the app | The old session is cleared, and the user has to sign in again |
+| Signing in with OAuth | Works if the server allows the app's scheme and origins |
+| Signing in with an email code | Works, but a wrong code shows `[object Object]` as the error |
+| Linking an account | Fails until the user updates the app |
+
+Before you deploy the server:
+
+1. Add the scheme that the installed app uses to `redirectSchemes`. If you never set one, it is `gau:`.
+2. Add the origins of the app to `trustedOrigins`.
+3. Test the released version of your app against a test server that runs 2.0.
+4. Have the updated app ready, and release it right after the server. The updated app needs a 2.0 server.
+
+Keep the old scheme until people have updated.
+
+## Custom adapters, providers and plugins
+
+**Adapters:** every member of the `Adapter` interface is now required, including `verification`. `linkAccount` and `updateAccount` are gone. gau writes sign-ins with `createUserWithAccount` and `commitSignIn`, which must be atomic. Follow [Writing an adapter](/adapters/#writing-an-adapter). If your adapter only wraps Drizzle, switching to `DrizzleAdapter` is usually less work.
+
+**Providers:** set `kind` to `oauth2`, `oidc` or `openid2`. `getAuthorizationUrl` and `validateCallback` receive one context object, and `validateCallback` returns plain token fields instead of arctic's `OAuth2Tokens`. The [OIDC and OAuth 2.0](/providers/oidc/) providers can replace most custom ones.
+
+**Templates and handlers:** code that called gau's internal request handlers has to use `createHandler(auth)` instead. Use `Response.json()` in place of gau's `json` helper.
+
+For new behavior on the server, write a [plugin](/guides/plugins/).
+
+## Check before you deploy
+
+- Type check your project. Most renamed options and imports show up there.
+- Start the production build with production settings. `createAuth` throws a `GauConfigError` that names the option to fix.
+- On a copy of your database, run the migration, then sign in with an existing account of each provider and confirm that you get the same user.
+- Create a new user, link and unlink a provider, and sign out.
+- Open the previous release of your desktop or mobile app against the test server.
+
+Then deploy in this order:
+
+1. Back up the production database.
+2. Add the column and the table.
+3. Register any new callback URLs.
+4. Run the duplicate queries again, and add the unique indexes.
+5. Deploy the server right after that, then release the updated apps.
+
+## Check after you deploy
+
+- Sign in with each provider, using an account from before the upgrade.
+- Call the auth routes from each other origin that uses them, such as your Tauri app. A `403` with the code `FORBIDDEN` usually means that an origin is missing from `trustedOrigins`.
+- Watch `onError` or your server logs for `EMAIL_ALREADY_EXISTS`, `SESSION_VALIDATION_FAILED` and `AUTH_HOOK_FAILED`.
+- Send new links for invites and other tokens you made with `auth.signJWT`.

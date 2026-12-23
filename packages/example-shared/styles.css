@@ -8,8 +8,7 @@
 [data-framework='sveltekit'] {
   --example-accent: #ff3e00;
 }
-[data-framework='solidstart'],
-[data-framework='solid2'] {
+[data-framework='solid'] {
   --example-accent: #6c9ed8;
 }
 [data-framework='tauri'],
@@ -165,6 +164,13 @@
   width: 1.25rem;
   height: 1.25rem;
   flex: none;
+}
+.example-badge {
+  padding: 0.125rem 0.5rem;
+  border-radius: 0.25rem;
+  background: #064e3b80;
+  color: #a7f3d0;
+  font-size: 0.75rem;
 }
 .example-danger {
   border-color: #7f1d1d80;

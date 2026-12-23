@@ -1,137 +1,227 @@
 ---
-title: User Impersonation
-description: Allow admins or support staff to sign in as other users for debugging or customer support.
+title: User impersonation
+description: Let administrators temporarily act as another user.
 ---
 
-import { Aside } from '@astrojs/starlight/components'
+import { Tabs, TabItem } from '@/components'
 
-Impersonation allows admins or support to sign in as other users for debugging, customer support, or demonstrations.
+The impersonation plugin lets an administrator sign in as another user for a limited time, for example to reproduce a support issue, and then return to their own session.
 
-## Configuration
+## Set up the server
 
-Enable impersonation in your `createAuth` configuration:
+Install `roles()` before `impersonation()`:
 
-```ts title="auth.ts" ins={8-16}
+```ts title="src/lib/server/auth.ts"
+import { createAuth } from '@rttnd/gau'
+import { roles } from '@rttnd/gau/plugins/roles'
+import { impersonation } from '@rttnd/gau/plugins/impersonation'
+
 export const auth = createAuth({
-  adapter,
-  providers,
-  roles: {
-    adminRoles: ['admin'],
-    adminUserIds: ['special-admin-id'],
-  },
-  impersonation: {
-    enabled: true,
-    allowedRoles: ['admin', 'support'],
-    cannotImpersonate: ['admin'],
-    maxTTL: 3600,
-    onImpersonate: ({ adminUserId, targetUserId, reason, timestamp }) => {
-      console.log(`Audit: ${adminUserId} impersonated ${targetUserId}: ${reason}`)
-    },
-  },
+  // adapter, providers and jwt
+  plugins: [
+    roles(),
+    impersonation({
+      maxTTL: 3600,
+      onImpersonate({ adminUserId, targetUserId, reason }) {
+        console.log('Impersonation started', { adminUserId, targetUserId, reason })
+      },
+    }),
+  ],
 })
 ```
 
-### Options
+Options:
 
-- `enabled` - Set to `true` to enable the impersonation feature
-- `allowedRoles` - Array of roles that can impersonate others (defaults to `adminRoles`)
-- `cannotImpersonate` - Array of roles that cannot be impersonated (defaults to `adminRoles`)
-- `maxTTL` - Maximum duration of an impersonation session in seconds (default: 3600)
-- `onImpersonate` - Hook called when impersonation starts
+- `allowedRoles`: roles that may impersonate. Defaults to the roles plugin's `adminRoles`. Users in the roles plugin's `adminUserIds` may always impersonate.
+- `cannotImpersonate`: roles that can't be impersonated. Defaults to the roles plugin's `adminRoles`. Users in `adminUserIds` can never be impersonated, whatever their role.
+- `maxTTL`: the longest an impersonation session can last, in seconds. Defaults to 3600, one hour.
+- `onImpersonate`: runs before the impersonation session is issued, with `adminUserId`, `targetUserId`, `reason`, `timestamp` and, when started through the route, `request`. Use it for audit logs. Throw to refuse.
+- `routes`: set to `false` to leave out the browser routes. Defaults to `true`.
 
-## Starting Impersonation
+## What an impersonation session can do
 
-Use the `startImpersonation` method to begin impersonating a user.
-`reason` is optional, it's passed to the `onImpersonate` hook for auditing purposes, you can also override the default `ttl` here.
+An impersonation session can't link or unlink sign-in methods, and can't sign the target user out everywhere. A plain sign-out signs the administrator out too. Use `endImpersonation()` to return to the administrator's session.
 
-```ts title="routes/api/admin/impersonate/+server.ts"
-import { auth } from '$lib/server/auth'
+The impersonation ends early when:
 
-export async function POST({ request, locals }) {
-  const session = await locals.getSession()
+- The administrator signs out everywhere, or their sessions are revoked.
+- The administrator is deleted, or loses permission to impersonate under `allowedRoles` and `adminUserIds`.
+- The target user signs out everywhere, their sessions are revoked, their account is deleted or they gain a protected role.
 
-  if (!session?.user?.isAdmin)
-    return new Response('Forbidden', { status: 403 })
+## Start and end from the browser
 
-  const { targetUserId, reason } = await request.json()
+Add the client plugin to your auth client:
 
-  const result = await auth.startImpersonation(session.user.id, targetUserId, {
-    reason,
-    ttl: 60 * 30,
-  })
+<Tabs syncKey="framework">
+  <TabItem label="SvelteKit">
+    ```svelte title="src/routes/+layout.svelte"
+    <script lang="ts">
+      import AuthProvider from '@rttnd/gau/client/svelte/AuthProvider.svelte'
+      import { impersonationClient } from '@rttnd/gau/plugins/impersonation/client'
 
-  if (!result)
-    return new Response('Impersonation failed', { status: 500 })
+      const { data, children } = $props()
+    </script>
 
-  return new Response(JSON.stringify({ success: true }), {
-    headers: [
-      ['Set-Cookie', result.cookie],
-      ['Set-Cookie', result.originalCookie],
-    ],
-  })
-}
+    <AuthProvider session={data.session} plugins={{ impersonation: impersonationClient() }}>
+      {@render children()}
+    </AuthProvider>
+    ```
+
+    `useAuth<Auth>()` then has the actions.
+  </TabItem>
+  <TabItem label="Solid">
+    Add `plugins` to the `AuthProvider` in your app:
+
+    ```tsx title="src/App.tsx"
+    import { impersonationClient } from '@rttnd/gau/plugins/impersonation/client'
+
+    <AuthProvider<Auth> session={session} plugins={{ impersonation: impersonationClient() }}>
+      {props.children}
+    </AuthProvider>
+    ```
+
+    `useAuth<Auth>()` then has the actions.
+  </TabItem>
+  <TabItem label="Marko">
+    Pass the plugin to the [`Auth` tag](/integrations/marko/#sign-in-and-out):
+
+    ```marko title="src/routes/admin/+page.marko"
+    import type { MarkoAuthValue } from "@rttnd/gau/client/marko";
+    import type { Auth } from "../../server/auth";
+    import GauAuth from "@rttnd/gau/client/marko/Auth.marko";
+    import { impersonationClient } from "@rttnd/gau/plugins/impersonation/client";
+
+    <const/userId=$global.data.userId>
+    <GauAuth/gauAuth
+      session=$global.data.session
+      plugins() { return { impersonation: impersonationClient() }; }
+    />
+    <const/auth=(gauAuth as MarkoAuthValue<Auth>)>
+
+    <button onClick() { auth.startImpersonation(userId); }>
+      Act as this user
+    </button>
+    ```
+
+    `auth` then has the actions. Browser code can't read `$global.data`, so keep the values it needs in a `<const>`.
+  </TabItem>
+  <TabItem label="Astro">
+    In a browser script, add the plugin to the vanilla client, as in the Vanilla tab. In an island, pass the same `plugins` to `AuthProvider`.
+  </TabItem>
+  <TabItem label="Vanilla">
+    ```ts title="src/client/auth.ts"
+    import type { auth as serverAuth } from '../server/auth'
+    import { createAuthClient } from '@rttnd/gau/client/vanilla'
+    import { impersonationClient } from '@rttnd/gau/plugins/impersonation/client'
+
+    export const auth = createAuthClient<typeof serverAuth>({
+      baseUrl: '/api/auth',
+      plugins: { impersonation: impersonationClient() },
+    })
+    ```
+  </TabItem>
+  <TabItem label="Bun.serve">
+    Add the plugin to the [vanilla client](/integrations/vanilla/) in the browser, as in the Vanilla tab.
+  </TabItem>
+  <TabItem label="Elysia">
+    Add the plugin to the [vanilla client](/integrations/vanilla/) in the browser, as in the Vanilla tab.
+  </TabItem>
+</Tabs>
+
+Then call the actions:
+
+```ts
+await auth.startImpersonation(userId, { reason: 'Support ticket 4821', ttl: 900 })
+// ...
+await auth.endImpersonation()
 ```
 
-### Result
+Both actions reload the client session. `ttl` is in seconds. Impersonation ends at the earliest of the requested duration, `maxTTL` and the administrator's original session expiry.
 
-- `token` - The impersonation session JWT containing `impersonatedBy` and `impersonationExpiresAt` claims
-- `cookie` - Set-Cookie header for the impersonation session
-- `originalCookie` - Set-Cookie header to stash the admin's session info
-- `maxAge` - The actual TTL used (capped by maxTTL)
+The actions use two routes, which need a cookie session:
 
-## Detecting Impersonation
+- `POST /api/auth/impersonation/start` with a JSON body of `userId` and optional `reason` and `ttl`. It refuses when the session is already impersonating someone.
+- `POST /api/auth/impersonation/end` restores the original administrator session with its original claims and remaining lifetime. Call it before the impersonation expires. It returns `401` if either session is invalid or the saved cookie doesn't match this impersonation.
 
-Check if the current session is an impersonation session:
+While impersonating, the client session has `impersonatedBy`, the administrator's user ID, and `impersonationExpiresAt`, in epoch seconds. Show a visible indicator so the administrator knows they are acting as someone else:
 
-```ts title="routes/+layout.server.ts"
-import { isImpersonating } from '@rttnd/gau'
+<Tabs syncKey="framework">
+  <TabItem label="SvelteKit">
+    ```svelte
+    <script lang="ts">
+      import { isImpersonating } from '@rttnd/gau/plugins/impersonation/client'
+      import { useAuth } from '$lib/auth'
 
-export async function load({ locals }) {
-  const session = await locals.getSession()
+      const auth = useAuth()
+    </script>
 
-  return {
-    user: session?.user,
-    isImpersonating: isImpersonating(session?.session),
-    impersonatedBy: session?.session?.impersonatedBy,
-  }
-}
-```
+    {#if isImpersonating(auth.session.session)}
+      <p>Acting as {auth.session.user?.name}</p>
+    {/if}
+    ```
+  </TabItem>
+  <TabItem label="Solid">
+    ```tsx
+    import { isImpersonating } from '@rttnd/gau/plugins/impersonation/client'
+    import { Show } from 'solid-js'
+    import { useAuth } from '~/lib/auth'
 
-Use this to show a visual indicator in your UI that the user is in impersonation mode.
+    export function ImpersonationBanner() {
+      const auth = useAuth()
 
-## Ending Impersonation
+      return (
+        <Show when={isImpersonating(auth.session().session)}>
+          <p>Acting as {auth.session().user?.name}</p>
+        </Show>
+      )
+    }
+    ```
+  </TabItem>
+  <TabItem label="Marko">
+    ```marko
+    import { isImpersonating } from "@rttnd/gau/plugins/impersonation/client";
 
-Restore the admin's original session when they're done:
+    <const/session=$global.data.session>
+    <if=isImpersonating(session.session)>
+      <p>Acting as ${session.user?.name}</p>
+    </if>
+    ```
+  </TabItem>
+  <TabItem label="Astro">
+    ```astro
+    ---
+    import { isImpersonating } from '@rttnd/gau/plugins/impersonation/client'
 
-```ts title="routes/api/admin/unimpersonate/+server.ts"
-import { auth } from '$lib/server/auth'
+    const { session, user } = await Astro.locals.getSession()
+    ---
 
-export async function POST({ request }) {
-  const result = await auth.endImpersonation(request)
+    {isImpersonating(session) && <p>Acting as {user?.name}</p>}
+    ```
+  </TabItem>
+  <TabItem label="Vanilla">
+    ```ts
+    import { isImpersonating } from '@rttnd/gau/plugins/impersonation/client'
+    import { auth } from './auth'
 
-  if (!result)
-    return new Response('No active impersonation', { status: 400 })
+    if (isImpersonating(auth.session.session))
+      showBanner(`Acting as ${auth.session.user?.name}`)
+    ```
+  </TabItem>
+  <TabItem label="Bun.serve">
+    Check `isImpersonating` on the session from `gau.getSession(request)` when you render the page, or in the browser as in the Vanilla tab.
+  </TabItem>
+  <TabItem label="Elysia">
+    Check `isImpersonating` on the session from `gau.getSession(request)` when you render the page, or in the browser as in the Vanilla tab.
+  </TabItem>
+</Tabs>
 
-  const headers = new Headers()
-  headers.set('Set-Cookie', result.cookie)
-  result.clearCookies.forEach(cookie => headers.append('Set-Cookie', cookie))
+## Custom server routes
 
-  return new Response(JSON.stringify({ success: true }), { headers })
-}
-```
+Use the built-in routes when you need to restore the original browser session. The server API starts from a trusted administrator ID. Get that ID from a verified session, never from a request parameter:
 
-### Result
+- `auth.startImpersonation(adminUserId, targetUserId, { reason, ttl })` returns `cookies`. Send each value as its own `Set-Cookie` header. One of them records the administrator's ID and session version. It throws a `GauError` when the impersonation isn't allowed.
+- `auth.endImpersonation(request)` returns `cookies` to send the same way. After an ID-based start, the administrator gets a fresh session with the configured lifetime and no original custom claims. The method returns `null` if the impersonation or saved cookie is invalid, or the administrator has lost permission.
 
-- `token` - The restored admin session JWT
-- `cookie` - Set-Cookie header for the restored session
-- `clearCookies` - Array of Set-Cookie headers to clear the stash cookie
+## Removing the plugin
 
-## Best Practices
-
-<Aside type="caution">
-  It's a good idea to always validate admin status in your route handlers before calling `startImpersonation`.
-</Aside>
-
-- Log all impersonation events via the `onImpersonate` hook
-- Set a reasonable `maxTTL`
-- Display a clear visual indicator when impersonation is active
+Before you remove the plugin, revoke the sessions of users who were being impersonated, or wait until `maxTTL` has passed since the last impersonation started.

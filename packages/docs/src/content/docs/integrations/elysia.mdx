@@ -3,25 +3,21 @@ title: Elysia
 description: How to integrate gau with Elysia.
 ---
 
-import { Steps } from '@astrojs/starlight/components'
-import FileTree from 'starlight-plugin-icons/components/FileTree.astro'
-import Aside from 'starlight-plugin-icons/components/Aside.astro'
+import { Steps, FileTree, Aside } from '@/components'
 
-This guide shows how to integrate `gau` with an Elysia server.
+This guide adds gau to an [Elysia](https://elysiajs.com/) server, using GitHub as the example provider. It assumes you have a `createAuth` setup from [Getting started](/guides/getting-started/). For a persistent database, see [Drizzle](/adapters/drizzle/). Options and client APIs shared by all integrations are described in [Framework integrations](/integrations/).
 
 <br />
 
 <Steps>
-1. ##### Follow the basic setup
+1. ##### Create the auth file
 
-    Complete the [Getting Started](/guides/getting-started) guide for installation, environment variables, and adding at least one OAuth provider.
-
-2. ##### Create your auth configuration
+    Wrap your `createAuth` instance with `createWebAuth`:
 
     ```ts title="src/auth.ts"
     import process from 'node:process'
+    import { createAuth, createWebAuth } from '@rttnd/gau'
     import { MemoryAdapter } from '@rttnd/gau/adapters/memory'
-    import { createAuth } from '@rttnd/gau/core'
     import { GitHub } from '@rttnd/gau/oauth'
 
     export const auth = createAuth({
@@ -32,74 +28,122 @@ This guide shows how to integrate `gau` with an Elysia server.
           clientSecret: process.env.AUTH_GITHUB_SECRET!,
         }),
       ],
-      jwt: {
-        secret: process.env.AUTH_SECRET!,
-      },
-      // When frontend runs on a different origin, set the trusted hosts, example:
-      // trustHosts: ['http://localhost:5173'],
+      jwt: { secret: process.env.AUTH_SECRET! },
     })
 
     export type Auth = typeof auth
+
+    export const gau = createWebAuth(auth)
     ```
 
-   <Aside type="note">
-     `gau` handles CORS and CSRF. For cross-origin setups, configure [`trustHosts`](/guides/configuration#trusthosts) in `createAuth`.
-   </Aside>
+    For GitHub, set the callback URL to `http://localhost:3000/api/auth/callback/github` during development.
 
-3. ##### Mount the fetch handler
+    Start your server with `NODE_ENV=development` while developing, for example with this script:
 
-    `createHandler(auth)` returns a standard Fetch handler `(req: Request) => Promise<Response>`.
-    You can mount it directly on an Elysia app using `.mount()`.
+    ```json title="package.json"
+    {
+      "scripts": {
+        "dev": "NODE_ENV=development bun run --watch src/index.ts"
+      }
+    }
+    ```
+
+    Without a bundler, gau uses [development mode](/guides/configuration/#development) only when `NODE_ENV` is exactly `development`. Unset or any other value means production behaviour, so local sign-in gets production cookie settings and `localhost` origins aren't trusted. You can also set `development: true` in `createAuth` for local runs.
+
+2. ##### Mount the auth routes
+
+    Pass every request under `/api/auth` to `gau.handle`:
 
     ```ts title="src/index.ts"
-    import { createHandler } from '@rttnd/gau/core'
     import { Elysia } from 'elysia'
-    import { auth } from './auth'
-
-    const handler = createHandler(auth)
+    import { gau } from './auth'
 
     const app = new Elysia()
-      .mount(handler)
-      .get('/', () => 'OK')
+      .all('/api/auth/*', ({ request }) => gau.handle(request), { parse: 'none' })
       .listen(3000)
-
-    console.log(`🦊 Elysia is running at ${app.server?.hostname}:${app.server?.port}`)
     ```
 
-4. ##### Configure CORS
+    `parse: 'none'` stops Elysia from reading the request body, so gau can read it.
 
-    You are probably not using Elysia exclusively for auth. In that case, disable `gau`'s CORS handling by setting `cors: false` in `createAuth`.
-    Then, configure CORS for your whole app using Elysia's [CORS plugin](https://elysiajs.com/plugins/cors.html#cors-plugin).
+3. ##### Add the middleware
 
-    ```ts title="src/index.ts" ins={1, 10}
-    import { cors } from '@elysiajs/cors'
-    import { createHandler } from '@rttnd/gau/core'
-    import { Elysia } from 'elysia'
-    import { auth } from './auth'
+    Wrap each page handler with `gau.refresh`. It refreshes the session as set by [`session.refresh`](/guides/configuration/#sessionrefresh) and adds the new cookie or `X-Refreshed-Token` header to the response your handler returns:
 
-    const handler = createHandler(auth)
+    ```ts title="src/index.ts"
+    const page = (render: (request: Request) => Response | Promise<Response>) =>
+      ({ request }: { request: Request }) => gau.refresh(request, () => render(request))
+    ```
 
+4. ##### Read the session on the server
+
+    `gau.getSession(request)` returns the client-safe session. A link starts sign-in and a form signs out:
+
+    ```ts title="src/index.ts"
+    const home = page(async (request) => {
+      const { user } = await gau.getSession(request)
+      const body = user
+        ? `<p>Welcome, ${user.name}!</p>
+           <form method="post" action="/api/auth/signout?redirectTo=/"><button>Sign out</button></form>`
+        : `<a href="/api/auth/github?redirectTo=/account">Sign in with GitHub</a>`
+      return new Response(body, { headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    })
+    ```
+
+    Escape user data before putting it into HTML. Use `gau.getServerSession(request)` only in server code that needs account tokens, and never send it to the browser.
+
+5. ##### Protect a page
+
+    Check the session before rendering the page or returning private data:
+
+    ```ts title="src/index.ts"
+    const account = page(async (request) => {
+      const session = await gau.getSession(request)
+      if (!session.user)
+        return Response.redirect(new URL('/', request.url), 302)
+
+      return Response.json({ user: session.user })
+    })
+
+    // The app from step 2, with both pages added
     const app = new Elysia()
-      .mount(handler)
-      .use(cors())
-      .get('/', () => 'OK')
+      .all('/api/auth/*', ({ request }) => gau.handle(request), { parse: 'none' })
+      .get('/', home)
+      .get('/account', account)
       .listen(3000)
-
-    console.log(`🦊 Elysia is running at ${app.server?.hostname}:${app.server?.port}`)
     ```
 
-5. ##### Try it
+    See [Protected routes](/guides/protected-routes/).
 
-    Look at the [Elysia Example](https://github.com/Rettend/gau/tree/main/packages/example-elysia).
+6. ##### Sign in and out
 
-6. ##### File Structure (example)
-
-    <FileTree>
-      - src
-        - auth.ts
-        - index.ts
-      - package.json
-    </FileTree>
+    Links and forms, as in step 4, need no client code. For reactive session state in the browser, use the [vanilla client](/integrations/vanilla/), and pass it the session from `gau.getSession()` when you render the page.
 
 </Steps>
 
+## Front end on another origin
+
+When your front end runs on another origin, such as `https://app.example.com`, add that origin to [`trustedOrigins`](/guides/configuration/#trustedorigins) in `createAuth`. gau then accepts its `POST` requests, allows it as a redirect target, and sends it CORS headers. You need no other CORS setup for the auth routes.
+
+```ts title="src/auth.ts"
+export const auth = createAuth({
+  // ...
+  trustedOrigins: ['https://app.example.com'],
+})
+```
+
+Entries are full origins with the scheme. Plain `http://` origins are allowed only in development, apart from `http://tauri.localhost`. In development, `http://localhost`, `http://127.0.0.1` and `http://[::1]` on any port are trusted without being listed.
+
+If you add Elysia's CORS plugin for your other routes, keep it from also answering the auth routes, or set `cors: false` in `createAuth` and let the plugin handle CORS for every route.
+
+In the front end, set the client's `baseUrl` to the full URL of the auth routes and its `strategy` to `'token'`. If the two origins can share cookies, you can use cookie mode instead: set `session.strategy` to `'cookie'` in `createAuth` and pass a full URL as `redirectTo`. See [Cookie mode and token mode](/integrations/#cookie-mode-and-token-mode).
+
+## File structure
+
+<FileTree>
+  - src
+    - auth.ts
+    - index.ts
+  - package.json
+</FileTree>
+
+See the [Elysia example](https://github.com/Rettend/gau/tree/main/packages/example-elysia) for a complete app.

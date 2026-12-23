@@ -1,9 +1,11 @@
 import type { MockInstance } from 'vite-plus/test'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
-import { requestAuthJson } from '../../src/client/shared/session'
+import { requestAuth } from '../../src/client/shared/request'
 import * as token from '../../src/client/token'
-import { AuthClientError, createAuthClient } from '../../src/client/vanilla'
-import * as tauriHelpers from '../../src/runtimes/tauri/index'
+import { ErrorCodes, GauClientError, createAuthClient } from '../../src/client/vanilla'
+import * as tauriHelpers from '../../src/runtimes/tauri/flows'
+import * as tauriRuntime from '../../src/runtimes/tauri'
+import { guest as guestSession, signedIn } from './sessions'
 
 describe('vanilla client', () => {
   const baseUrl = 'http://api.test/api/auth'
@@ -23,9 +25,12 @@ describe('vanilla client', () => {
   const makeJsonResponse = (data: any, headers: Record<string, string> = { 'content-type': 'application/json' }) =>
     new Response(JSON.stringify(data), { headers })
 
-  const sessionPayload = (id: string) => ({ user: { id }, session: { sub: id }, accounts: [], providers: [] })
-  const guestPayload = { user: null, session: null, accounts: null, providers: ['github'] }
-  const rejectedSession = () => Response.json(guestPayload, { status: 401 })
+  const sessionPayload = (id: string) => signedIn(id)
+  const guestPayload = guestSession(['github'])
+  const rejectedSession = () => Response.json({
+    error: { code: ErrorCodes.SESSION_INVALID, message: 'Invalid session' },
+  }, { status: 401 })
+  const authHeaders = (headers?: Record<string, string>) => new Headers({ Accept: 'application/json', ...headers })
 
   beforeEach(() => {
     sessionToken = null
@@ -45,38 +50,38 @@ describe('vanilla client', () => {
     vi.restoreAllMocks()
   })
 
-  it('fetchSession: no token -> uses credentials and returns JSON session', async () => {
+  it('refreshSession: no token -> sends cookies and returns the JSON session', async () => {
     fetchSpy.mockResolvedValueOnce(makeJsonResponse(sessionPayload('u1')))
 
     const client = createAuthClient({ baseUrl })
-    const s = await client.fetchSession()
+    const s = await client.refreshSession()
     expect(s).toEqual(sessionPayload('u1'))
 
     expect(fetchSpy).toHaveBeenCalledWith(
       `${baseUrl}/session`,
-      { credentials: 'include' },
+      { credentials: 'include', headers: authHeaders() },
     )
   })
 
-  it('fetchSession: with token -> sends Authorization header', async () => {
+  it('refreshSession: with token -> sends Authorization header', async () => {
     sessionToken = 'tok-123'
     fetchSpy.mockResolvedValueOnce(makeJsonResponse(sessionPayload('u2')))
 
-    const client = createAuthClient({ baseUrl })
-    const s = await client.fetchSession()
+    const client = createAuthClient({ strategy: 'token', baseUrl })
+    const s = await client.refreshSession()
     expect(s).toEqual(sessionPayload('u2'))
 
     expect(fetchSpy).toHaveBeenCalledWith(`${baseUrl}/session`, {
       credentials: 'omit',
-      headers: { Authorization: 'Bearer tok-123' },
+      headers: authHeaders({ Authorization: 'Bearer tok-123' }),
     })
   })
 
-  it('fetchSession rejects a non-JSON fallback rather than reporting a successful anonymous session', async () => {
+  it('refreshSession rejects a non-JSON fallback rather than reporting a successful anonymous session', async () => {
     fetchSpy.mockResolvedValueOnce(new Response('OK', { headers: { 'content-type': 'text/plain' } }))
 
     const client = createAuthClient({ baseUrl })
-    await expect(client.fetchSession()).rejects.toMatchObject({ code: 'INVALID_RESPONSE', status: 200 })
+    await expect(client.refreshSession()).rejects.toMatchObject({ code: 'INVALID_RESPONSE', status: 200 })
   })
 
   it('refreshSession updates internal state and notifies listeners', async () => {
@@ -97,27 +102,56 @@ describe('vanilla client', () => {
     expect(listener).toHaveBeenCalledTimes(1)
   })
 
+  async function loadTokenClient(userId: string) {
+    const client = createAuthClient({ strategy: 'token', baseUrl })
+    fetchSpy.mockResolvedValueOnce(Response.json(sessionPayload(userId)))
+    await client.refreshSession()
+    fetchSpy.mockClear()
+    return client
+  }
+
+  it('ignores a conflicting server session without interrupting an active token refresh', async () => {
+    sessionToken = 'saved-token'
+    const client = await loadTokenClient('token-user')
+    const listener = vi.fn()
+    client.onSessionChange(listener)
+    const pending = Promise.withResolvers<Response>()
+    fetchSpy.mockReturnValueOnce(pending.promise)
+    const refresh = client.refreshSession()
+
+    client.setSession(sessionPayload('cookie-user'))
+    expect(client.session.user?.id).toBe('token-user')
+    expect(listener).not.toHaveBeenCalled()
+
+    const refreshed = { ...sessionPayload('token-user'), providers: ['github'] }
+    pending.resolve(Response.json(refreshed))
+    await expect(refresh).resolves.toEqual(refreshed)
+    expect(listener).toHaveBeenCalledExactlyOnceWith(refreshed)
+  })
+
   describe('rejected sessions', () => {
-    it('clears an expired bearer token with one request and publishes the guest session and providers', async () => {
+    it('retries anonymously after an expired bearer token and publishes the guest session and providers', async () => {
       sessionToken = 'expired-token'
-      const client = createAuthClient({ baseUrl })
+      const client = createAuthClient({ strategy: 'token', baseUrl })
       const listener = vi.fn()
       const errors = vi.fn()
       client.onSessionChange(listener)
       client.onSessionError(errors)
       fetchSpy.mockResolvedValueOnce(new Response('private error', { status: 500 }))
-      await expect(client.refreshSession()).rejects.toBeInstanceOf(AuthClientError)
+      await expect(client.refreshSession()).rejects.toBeInstanceOf(GauClientError)
       expect(client.sessionLoaded).toBe(false)
       expect(client.sessionError).not.toBeNull()
       fetchSpy.mockClear()
-      fetchSpy.mockResolvedValueOnce(rejectedSession())
+      fetchSpy.mockResolvedValueOnce(rejectedSession()).mockResolvedValueOnce(Response.json(guestPayload))
 
       await expect(client.refreshSession()).resolves.toEqual(guestPayload)
 
-      expect(fetchSpy).toHaveBeenCalledExactlyOnceWith(`${baseUrl}/session`, {
+      expect(fetchSpy).toHaveBeenNthCalledWith(1, `${baseUrl}/session`, {
         credentials: 'omit',
-        headers: { Authorization: 'Bearer expired-token' },
+        headers: authHeaders({ Authorization: 'Bearer expired-token' }),
       })
+      expect(fetchSpy).toHaveBeenNthCalledWith(2, `${baseUrl}/session`, { credentials: 'omit', headers: authHeaders() })
+      expect(fetchSpy).toHaveBeenCalledTimes(2)
       expect(sessionToken).toBeNull()
       expect(mockClearSessionToken).toHaveBeenCalledTimes(1)
       expect(mockStoreSessionToken).not.toHaveBeenCalled()
@@ -130,50 +164,19 @@ describe('vanilla client', () => {
 
     it.each([null, ''])('accepts a cookie session rejection without clearing stored token %s', async (savedToken) => {
       sessionToken = savedToken
-      const guest = { ...guestPayload, accounts: [], providers: [] }
-      fetchSpy.mockResolvedValueOnce(Response.json(guest, { status: 401 }))
+      const guest = guestSession()
+      fetchSpy.mockResolvedValueOnce(rejectedSession()).mockResolvedValueOnce(Response.json(guest))
       const client = createAuthClient({ baseUrl })
 
       await expect(client.refreshSession()).resolves.toEqual(guest)
 
-      expect(fetchSpy).toHaveBeenCalledExactlyOnceWith(`${baseUrl}/session`, { credentials: 'include' })
+      expect(fetchSpy).toHaveBeenNthCalledWith(1, `${baseUrl}/session`, { credentials: 'include', headers: authHeaders() })
+      expect(fetchSpy).toHaveBeenNthCalledWith(2, `${baseUrl}/session`, { credentials: 'omit', headers: authHeaders() })
       expect(mockClearSessionToken).not.toHaveBeenCalled()
       expect(sessionToken).toBe(savedToken)
       expect(client.session).toEqual(guest)
       expect(client.sessionLoaded).toBe(true)
       expect(client.sessionError).toBeNull()
-    })
-
-    it.each(['expired-token', null])('fetchSession remains a pure read for a 401 with token %s', async (savedToken) => {
-      sessionToken = savedToken
-      const client = createAuthClient({ baseUrl, session: sessionPayload('current') })
-      fetchSpy.mockResolvedValueOnce(new Response('private error', { status: 500 }))
-      await expect(client.refreshSession()).rejects.toBeInstanceOf(AuthClientError)
-      const previousError = client.sessionError
-      const listener = vi.fn()
-      const errors = vi.fn()
-      client.onSessionChange(listener)
-      client.onSessionError(errors)
-      fetchSpy.mockClear()
-      fetchSpy.mockResolvedValueOnce(rejectedSession())
-
-      await expect(client.fetchSession()).resolves.toEqual(guestPayload)
-
-      expect(fetchSpy).toHaveBeenCalledTimes(1)
-      expect(sessionToken).toBe(savedToken)
-      expect(mockClearSessionToken).not.toHaveBeenCalled()
-      expect(client.session).toEqual(sessionPayload('current'))
-      expect(client.sessionError).toBe(previousError)
-      expect(listener).not.toHaveBeenCalled()
-      expect(errors).not.toHaveBeenCalled()
-    })
-
-    it('fetchSession does not mark an unloaded client as loaded for a 401', async () => {
-      fetchSpy.mockResolvedValueOnce(rejectedSession())
-      const client = createAuthClient({ baseUrl })
-      await client.fetchSession()
-      expect(client.sessionLoaded).toBe(false)
-      expect(client.session.providers).toEqual([])
     })
 
     it.each([
@@ -194,8 +197,8 @@ describe('vanilla client', () => {
       ['array JSON', []],
     ])('rejects a 401 with %s without changing credentials or session', async (_name, body) => {
       sessionToken = 'saved-token'
+      const client = await loadTokenClient('current')
       fetchSpy.mockResolvedValueOnce(Response.json(body, { status: 401 }))
-      const client = createAuthClient({ baseUrl, session: sessionPayload('current') })
       const listener = vi.fn()
       client.onSessionChange(listener)
 
@@ -214,9 +217,9 @@ describe('vanilla client', () => {
       ['malformed JSON', () => new Response('{private', { status: 401, headers: { 'Content-Type': 'application/json' } })],
     ])('rejects a %s 401 without clearing the token', async (_name, response) => {
       sessionToken = 'saved-token'
+      const client = await loadTokenClient('current')
       fetchSpy.mockResolvedValueOnce(response())
-      const client = createAuthClient({ baseUrl, session: sessionPayload('current') })
-      await expect(client.refreshSession()).rejects.toMatchObject({ code: 'INVALID_RESPONSE', status: 401 })
+      await expect(client.refreshSession()).rejects.toMatchObject({ code: 'HTTP_ERROR', status: 401 })
       expect(sessionToken).toBe('saved-token')
       expect(mockClearSessionToken).not.toHaveBeenCalled()
       expect(client.session).toEqual(sessionPayload('current'))
@@ -225,8 +228,8 @@ describe('vanilla client', () => {
 
     it.each([403, 500])('does not treat a guest response with HTTP %s as expiration', async (status) => {
       sessionToken = 'saved-token'
+      const client = await loadTokenClient('current')
       fetchSpy.mockResolvedValueOnce(Response.json(guestPayload, { status }))
-      const client = createAuthClient({ baseUrl, session: sessionPayload('current') })
       await expect(client.refreshSession()).rejects.toMatchObject({ code: 'HTTP_ERROR', status })
       expect(sessionToken).toBe('saved-token')
       expect(mockClearSessionToken).not.toHaveBeenCalled()
@@ -235,8 +238,8 @@ describe('vanilla client', () => {
 
     it('preserves credentials and session after a network failure', async () => {
       sessionToken = 'saved-token'
+      const client = await loadTokenClient('current')
       fetchSpy.mockRejectedValueOnce(new Error('private network error'))
-      const client = createAuthClient({ baseUrl, session: sessionPayload('current') })
       await expect(client.refreshSession()).rejects.toMatchObject({ code: 'NETWORK_ERROR' })
       expect(sessionToken).toBe('saved-token')
       expect(mockClearSessionToken).not.toHaveBeenCalled()
@@ -246,22 +249,48 @@ describe('vanilla client', () => {
 
     it('keeps the generic token JSON request strict even for a signed-out 401', async () => {
       fetchSpy.mockResolvedValueOnce(rejectedSession())
-      await expect(requestAuthJson(`${baseUrl}/token`, {})).rejects.toMatchObject({ code: 'HTTP_ERROR', status: 401 })
+      await expect(requestAuth(`${baseUrl}/token`, {})).rejects.toMatchObject({ code: 'SESSION_INVALID', status: 401 })
       expect(mockClearSessionToken).not.toHaveBeenCalled()
     })
 
-    it.each(['new token', 'same token', 'setSession'])('ignores an old 401 after applying %s', async (action) => {
+    it.each([
+      {},
+      { user: {} },
+      { user: { id: 1 } },
+      { user: null },
+      { ...guestPayload, linkProviders: undefined },
+      { ...guestPayload, session: { sub: 'user' } },
+      { ...sessionPayload('user'), session: null },
+      { ...sessionPayload('user'), accounts: null },
+      [],
+      'ok',
+    ])('rejects a response that is not a session: %j', async (body) => {
+      fetchSpy.mockResolvedValueOnce(Response.json(body))
+      const current = sessionPayload('current')
+      const client = createAuthClient({ baseUrl, session: current })
+      await expect(client.refreshSession()).rejects.toMatchObject({ code: 'INVALID_SESSION' })
+      expect(client.session).toBe(current)
+    })
+
+    it('does not clear credentials or publish a session if the anonymous retry fails', async () => {
+      sessionToken = 'saved-token'
+      const client = await loadTokenClient('current')
+      const current = client.session
+      fetchSpy.mockResolvedValueOnce(rejectedSession()).mockResolvedValueOnce(Response.json(sessionPayload('wrong')))
+      await expect(client.refreshSession()).rejects.toMatchObject({ code: 'INVALID_SESSION', status: 200 })
+      expect(sessionToken).toBe('saved-token')
+      expect(client.session).toBe(current)
+    })
+
+    it.each(['new token', 'same token'])('ignores an old 401 after applying %s', async (action) => {
       sessionToken = 'old-token'
       const pending = Promise.withResolvers<Response>()
+      const client = await loadTokenClient('old')
       fetchSpy.mockReturnValueOnce(pending.promise)
-      const client = createAuthClient({ baseUrl, session: sessionPayload('old') })
       const oldRefresh = client.refreshSession()
       const next = sessionPayload('new')
-      if (action === 'setSession') client.setSession(next)
-      else {
-        fetchSpy.mockResolvedValueOnce(makeJsonResponse(next))
-        await client.applySessionToken(action === 'same token' ? 'old-token' : 'new-token')
-      }
+      fetchSpy.mockResolvedValueOnce(makeJsonResponse(next))
+      await client.applySessionToken(action === 'same token' ? 'old-token' : 'new-token')
       const listener = vi.fn()
       const errors = vi.fn()
       client.onSessionChange(listener)
@@ -282,12 +311,13 @@ describe('vanilla client', () => {
       sessionToken = 'saved-token'
       const pending = Promise.withResolvers<Response>()
       fetchSpy.mockReturnValueOnce(pending.promise)
-      const client = createAuthClient({ baseUrl })
+      const client = createAuthClient({ strategy: 'token', baseUrl })
       const listener = vi.fn()
       client.onSessionChange(listener)
       const oldRefresh = client.refreshSession()
       const next = latest === 'signed in' ? sessionPayload('new') : { ...guestPayload, providers: ['google'] }
-      fetchSpy.mockResolvedValueOnce(Response.json(next, { status: latest === 'signed in' ? 200 : 401 }))
+      if (latest === 'signed out') fetchSpy.mockResolvedValueOnce(rejectedSession())
+      fetchSpy.mockResolvedValueOnce(Response.json(next))
       await client.refreshSession()
       pending.resolve(latest === 'signed in' ? rejectedSession() : makeJsonResponse(sessionPayload('old')))
 
@@ -303,8 +333,8 @@ describe('vanilla client', () => {
       sessionToken = 'saved-token'
       const first = Promise.withResolvers<Response>()
       const latest = Promise.withResolvers<Response>()
+      const client = await loadTokenClient('current')
       fetchSpy.mockReturnValueOnce(first.promise).mockReturnValueOnce(latest.promise)
-      const client = createAuthClient({ baseUrl, session: sessionPayload('current') })
       const listener = vi.fn()
       client.onSessionChange(listener)
       const oldRefresh = client.refreshSession()
@@ -316,6 +346,7 @@ describe('vanilla client', () => {
       expect(sessionToken).toBe('saved-token')
       expect(mockClearSessionToken).not.toHaveBeenCalled()
       expect(listener).not.toHaveBeenCalled()
+      fetchSpy.mockResolvedValueOnce(Response.json(guestPayload))
       latest.resolve(rejectedSession())
       await expect(latestRefresh).resolves.toEqual(guestPayload)
       expect(sessionToken).toBeNull()
@@ -327,8 +358,8 @@ describe('vanilla client', () => {
       sessionToken = 'old-token'
       const pending = Promise.withResolvers<Response>()
       const signout = Promise.withResolvers<Response>()
+      const client = await loadTokenClient('old')
       fetchSpy.mockReturnValueOnce(pending.promise).mockReturnValueOnce(signout.promise)
-      const client = createAuthClient({ baseUrl, session: sessionPayload('old') })
       const oldRefresh = client.refreshSession()
       const signingOut = client.signOut()
       const listener = vi.fn()
@@ -349,20 +380,19 @@ describe('vanilla client', () => {
     })
 
     it.each(['rejected session', 'successful session', 'HTTP error', 'network error'])(
-      'ignores state effects from an old %s after an external token change without a revision',
+      'reads again with a token stored during an old %s and ignores the old result',
       async (responseKind) => {
         sessionToken = 'old-token'
-        const client = createAuthClient({ baseUrl, session: sessionPayload('new-account') })
-        fetchSpy.mockResolvedValueOnce(new Response('previous private error', { status: 503 }))
-        await expect(client.refreshSession()).rejects.toBeInstanceOf(AuthClientError)
-        const previousError = client.sessionError
+        const client = createAuthClient({ strategy: 'token', baseUrl })
         const listener = vi.fn()
         const errors = vi.fn()
         client.onSessionChange(listener)
         client.onSessionError(errors)
         const pending = Promise.withResolvers<Response>()
-        fetchSpy.mockReturnValueOnce(pending.promise)
-        const oldRefresh = client.refreshSession()
+        fetchSpy
+          .mockReturnValueOnce(pending.promise)
+          .mockResolvedValueOnce(makeJsonResponse(sessionPayload('new-account')))
+        const refresh = client.refreshSession()
         sessionToken = 'new-token'
         if (responseKind === 'network error') pending.reject(new Error('private network error'))
         else pending.resolve(responseKind === 'rejected session'
@@ -371,23 +401,58 @@ describe('vanilla client', () => {
             ? makeJsonResponse(sessionPayload('old-account'))
             : new Response('private backend error', { status: 500 }))
 
-        if (responseKind.endsWith('error')) await expect(oldRefresh).rejects.toBeInstanceOf(AuthClientError)
-        else await expect(oldRefresh).resolves.toBe(client.session)
-
+        await expect(refresh).resolves.toEqual(sessionPayload('new-account'))
+        expect(fetchSpy).toHaveBeenCalledTimes(2)
+        expect(fetchSpy).toHaveBeenLastCalledWith(`${baseUrl}/session`, {
+          credentials: 'omit',
+          headers: authHeaders({ Authorization: 'Bearer new-token' }),
+        })
         expect(sessionToken).toBe('new-token')
         expect(mockClearSessionToken).not.toHaveBeenCalled()
-        expect(client.session).toEqual(sessionPayload('new-account'))
-        expect(client.sessionError).toBe(previousError)
-        expect(listener).not.toHaveBeenCalled()
-        expect(errors).not.toHaveBeenCalled()
+        expect(client.sessionLoaded).toBe(true)
+        expect(listener).toHaveBeenCalledExactlyOnceWith(sessionPayload('new-account'))
+        expect(errors).toHaveBeenCalledExactlyOnceWith(null)
       },
     )
+
+    it('uses the last read when the token changes during every read', async () => {
+      sessionToken = 'token-0'
+      let reads = 0
+      fetchSpy.mockImplementation(async () => {
+        sessionToken = `token-${++reads}`
+        return makeJsonResponse(sessionPayload(`read-${reads}`))
+      })
+      const client = createAuthClient({ strategy: 'token', baseUrl })
+
+      await expect(client.refreshSession()).resolves.toEqual(sessionPayload('read-3'))
+      expect(fetchSpy).toHaveBeenCalledTimes(3)
+      expect(client.session).toEqual(sessionPayload('read-3'))
+    })
+
+    it('does not clear a token stored while its rejected predecessor was being read', async () => {
+      sessionToken = 'token-0'
+      let reads = 0
+      fetchSpy.mockImplementation(async (_input, init) => {
+        reads++
+        if (new Headers(init?.headers).has('Authorization')) {
+          sessionToken = `token-${reads}`
+          return rejectedSession()
+        }
+        return Response.json(guestPayload)
+      })
+      const client = createAuthClient({ strategy: 'token', baseUrl })
+
+      await expect(client.refreshSession()).resolves.toEqual(guestPayload)
+      expect(fetchSpy).toHaveBeenCalledTimes(4)
+      expect(mockClearSessionToken).not.toHaveBeenCalled()
+      expect(sessionToken).toBe('token-3')
+    })
   })
 
   it('signIn returns provider URL with query params', async () => {
     const client = createAuthClient({ baseUrl })
-    const url = await client.signIn('github', { redirectTo: 'http://app.test/cb', profile: 'work' })
-    expect(url).toBe(`${baseUrl}/github?redirectTo=http%3A%2F%2Fapp.test%2Fcb&profile=work`)
+    const url = await client.signIn('github', { redirectTo: 'http://app.test/cb' })
+    expect(url).toBe(`${baseUrl}/github?redirectTo=http%3A%2F%2Fapp.test%2Fcb`)
   })
 
   it('signIn without redirect leaves URL untouched', async () => {
@@ -396,43 +461,89 @@ describe('vanilla client', () => {
     expect(url).toBe(`${baseUrl}/github`)
   })
 
-  it('linkAccount: uses redirect URL when Response is redirected', async () => {
-    sessionToken = 't'
-    const redirectedResponse = { redirected: true, url: 'https://provider.test/redirect', json: vi.fn().mockResolvedValue({}), ok: true } as any
-    fetchSpy.mockResolvedValueOnce(redirectedResponse)
-
+  it('signIn returns the browser URL whether or not it is asked to navigate', async () => {
+    const location = { href: 'https://app.test/current' }
+    vi.stubGlobal('window', { location })
     const client = createAuthClient({ baseUrl })
-    const url = await client.linkAccount('github', { redirectTo: 'http://app/cb', profile: 'p1' })
-    expect(fetchSpy).toHaveBeenCalledWith(
-      `${baseUrl}/link/github?redirectTo=http%3A%2F%2Fapp%2Fcb&profile=p1&redirect=false`,
-      { credentials: 'omit', headers: { Authorization: 'Bearer t' } },
-    )
-    expect(url).toBe('https://provider.test/redirect')
+    expect(await client.signIn('github', { navigate: false })).toBe(`${baseUrl}/github`)
+    expect(location.href).toBe('https://app.test/current')
+    expect(await client.signIn('github')).toBe(`${baseUrl}/github`)
+    expect(location.href).toBe(`${baseUrl}/github`)
+  })
+
+  it('linkAccount rejects a redirect to a page instead of navigating to it', async () => {
+    sessionToken = 't'
+    const page = new Response('<html></html>', { headers: { 'content-type': 'text/html' } })
+    Object.defineProperties(page, { redirected: { value: true }, url: { value: 'https://proxy.test/login' } })
+    fetchSpy.mockResolvedValueOnce(page)
+
+    const client = createAuthClient({ strategy: 'token', baseUrl })
+    await expect(client.linkAccount('github', { redirectTo: 'http://app/cb' })).rejects.toMatchObject({ code: 'INVALID_RESPONSE' })
+  })
+
+  it('recovers from a signed-out 401 that also carries the signed-out session', async () => {
+    sessionToken = 'old-token'
+    const error = { code: ErrorCodes.SESSION_INVALID, message: 'Invalid session' }
+    fetchSpy
+      .mockResolvedValueOnce(Response.json({ ...guestPayload, error }, { status: 401 }))
+      .mockResolvedValueOnce(Response.json(guestPayload))
+    const client = createAuthClient({ baseUrl, strategy: 'token' })
+    await expect(client.refreshSession()).resolves.toEqual(guestPayload)
+    expect(sessionToken).toBeNull()
+  })
+
+  it('notifies every listener and finishes signing out when a listener throws', async () => {
+    const error = new Error('listener failed')
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const client = createAuthClient({ baseUrl, session: sessionPayload('u1') })
+    const fail = () => { throw error }
+    client.onSessionChange(fail)
+    client.onSessionError(fail)
+    const sessions = vi.fn()
+    const errors = vi.fn()
+    client.onSessionChange(sessions)
+    client.onSessionError(errors)
+    fetchSpy.mockResolvedValueOnce(new Response()).mockResolvedValueOnce(Response.json(guestPayload))
+    await client.signOut()
+    expect(fetchSpy).toHaveBeenNthCalledWith(1, `${baseUrl}/signout`, expect.objectContaining({ method: 'POST' }))
+    expect(client.session).toEqual(guestPayload)
+    expect(sessions).toHaveBeenLastCalledWith(guestPayload)
+    expect(errors).toHaveBeenLastCalledWith(null)
+    expect(log).toHaveBeenCalledWith('Client listener failed', error)
+  })
+
+  it('keeps the provider lists but offers nothing to link after signing out', async () => {
+    const lists = { providers: ['github'], linkProviders: ['email'] }
+    const client = createAuthClient({ baseUrl, session: { ...sessionPayload('u1'), ...lists } })
+    fetchSpy.mockRejectedValue(new TypeError('offline'))
+    await expect(client.signOut()).rejects.toMatchObject({ code: 'NETWORK_ERROR' })
+    expect(client.session).toEqual({ user: null, session: null, accounts: null, ...lists, linkProviders: [] })
   })
 
   it('linkAccount: uses JSON url when present', async () => {
     sessionToken = 't'
-    fetchSpy.mockResolvedValueOnce({ redirected: false, url: '', json: vi.fn().mockResolvedValue({ url: 'https://from-json' }) } as any)
+    fetchSpy.mockResolvedValueOnce(Response.json({ url: 'https://from-json' }))
 
-    const client = createAuthClient({ baseUrl })
+    const client = createAuthClient({ strategy: 'token', baseUrl })
     const url = await client.linkAccount('google', { redirectTo: 'http://app/cb' })
     expect(url).toBe('https://from-json')
   })
 
-  it('linkAccount: falls back to constructed URL when no redirect or JSON url', async () => {
+  it('linkAccount: rejects an invalid response instead of navigating to the auth endpoint', async () => {
     sessionToken = null
-    fetchSpy.mockResolvedValueOnce({ redirected: false, url: '', json: vi.fn().mockRejectedValue(new Error('no json')) } as any)
+    fetchSpy.mockResolvedValueOnce(new Response('not JSON'))
 
     const client = createAuthClient({ baseUrl })
-    const url = await client.linkAccount('discord', { profile: 'default' })
+    await expect(client.linkAccount('discord')).rejects.toMatchObject({
+      code: 'INVALID_RESPONSE', status: 200,
+    })
     expect(fetchSpy).toHaveBeenCalledWith(
-      `${baseUrl}/link/discord?profile=default&redirect=false`,
-      { credentials: 'include' },
+      `${baseUrl}/link/discord?redirect=false`,
+      { credentials: 'include', headers: authHeaders() },
     )
-    expect(url).toBe(`${baseUrl}/link/discord?profile=default&redirect=false`)
   })
 
-  it('unlinkAccount: returns true on 200 and refreshes session', async () => {
+  it('unlinkAccount: resolves on 200 and refreshes session', async () => {
     fetchSpy
       .mockResolvedValueOnce({ ok: true }) // POST unlink
       .mockResolvedValueOnce(makeJsonResponse(sessionPayload('u5'))) // refreshSession
@@ -440,62 +551,71 @@ describe('vanilla client', () => {
     const client = createAuthClient({ baseUrl })
     const listener = vi.fn()
     client.onSessionChange(listener)
-    const ok = await client.unlinkAccount('github')
-    expect(ok).toBe(true)
-    expect(fetchSpy).toHaveBeenNthCalledWith(1, `${baseUrl}/unlink/github`, { method: 'POST', credentials: 'include' })
-    expect(fetchSpy).toHaveBeenNthCalledWith(2, `${baseUrl}/session`, { credentials: 'include' })
+    await expect(client.unlinkAccount('github')).resolves.toBeUndefined()
+    expect(fetchSpy).toHaveBeenNthCalledWith(1, `${baseUrl}/unlink/github`, {
+      method: 'POST', credentials: 'include', headers: authHeaders(),
+    })
+    expect(fetchSpy).toHaveBeenNthCalledWith(2, `${baseUrl}/session`, { credentials: 'include', headers: authHeaders() })
     expect(listener).toHaveBeenCalledWith(sessionPayload('u5'))
   })
 
-  it('unlinkAccount: returns false on non-OK', async () => {
-    fetchSpy.mockResolvedValueOnce({ ok: false } as any)
+  it('unlinkAccount: surfaces the server error and does not refresh after failing', async () => {
+    fetchSpy.mockResolvedValueOnce(Response.json({
+      error: { code: ErrorCodes.CANNOT_UNLINK_LAST_LOGIN, message: 'Keep at least one sign-in method.' },
+    }, { status: 400 }))
     const client = createAuthClient({ baseUrl })
-    const ok = await client.unlinkAccount('github')
-    expect(ok).toBe(false)
+    const failed = client.unlinkAccount('github')
+    await expect(failed).rejects.toBeInstanceOf(GauClientError)
+    await expect(failed).rejects.toMatchObject({
+      code: 'CANNOT_UNLINK_LAST_LOGIN', status: 400, message: 'Keep at least one sign-in method.',
+    })
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
   })
 
   it('signOut: sends Authorization before clearing token, then refreshes session', async () => {
     sessionToken = 'to-clear'
     fetchSpy
       .mockResolvedValueOnce({ ok: true }) // POST signout
-      .mockResolvedValueOnce(makeJsonResponse({ user: null, session: null, accounts: null, providers: [] })) // refreshSession
+      .mockResolvedValueOnce(makeJsonResponse(guestSession())) // refreshSession
 
-    const client = createAuthClient({ baseUrl })
+    const client = createAuthClient({ strategy: 'token', baseUrl })
     const listener = vi.fn()
     client.onSessionChange(listener)
     await client.signOut()
     expect(sessionToken).toBeNull()
     expect(fetchSpy).toHaveBeenNthCalledWith(1, `${baseUrl}/signout`, {
       method: 'POST',
-      credentials: 'include',
-      headers: { Authorization: 'Bearer to-clear' },
+      credentials: 'omit',
+      headers: authHeaders({ Authorization: 'Bearer to-clear' }),
     })
-    expect(fetchSpy).toHaveBeenNthCalledWith(2, `${baseUrl}/session`, { credentials: 'include' })
-    expect(listener).toHaveBeenCalledWith({ user: null, session: null, accounts: null, providers: [] })
+    expect(fetchSpy).toHaveBeenNthCalledWith(2, `${baseUrl}/session`, { credentials: 'omit', headers: authHeaders() })
+    expect(listener).toHaveBeenCalledWith(guestSession())
   })
 
   it('signIn uses Tauri helper when environment is Tauri', async () => {
-    const isTauriSpy = vi.spyOn(tauriHelpers, 'isTauri').mockReturnValue(true)
-    const signInWithTauriSpy = vi.spyOn(tauriHelpers, 'signInWithTauri').mockResolvedValue()
+    const isTauriSpy = vi.spyOn(tauriRuntime, 'isTauri').mockReturnValue(true)
+    const nativeUrl = `${baseUrl}/github?code_challenge=proof`
+    const signInWithTauriSpy = vi.spyOn(tauriHelpers, 'signInWithTauri').mockResolvedValue(nativeUrl)
 
     const client = createAuthClient({ baseUrl, scheme: 'myapp' })
-    const url = await client.signIn('github', { redirectTo: 'https://app.test/callback', profile: 'work' })
+    const url = await client.signIn('github', { redirectTo: 'https://app.test/callback', navigate: false })
 
-    expect(signInWithTauriSpy).toHaveBeenCalledWith('github', baseUrl, 'myapp', 'https://app.test/callback', 'work')
-    expect(url).toBe(`${baseUrl}/github?redirectTo=https%3A%2F%2Fapp.test%2Fcallback&profile=work`)
+    expect(signInWithTauriSpy).toHaveBeenCalledWith('github', baseUrl, 'myapp', 'https://app.test/callback', { navigate: false })
+    expect(url).toBe(nativeUrl)
 
     isTauriSpy.mockReturnValue(false)
   })
 
   it('linkAccount uses Tauri helper and skips fetch when environment is Tauri', async () => {
-    const isTauriSpy = vi.spyOn(tauriHelpers, 'isTauri').mockReturnValue(true)
-    const linkAccountWithTauriSpy = vi.spyOn(tauriHelpers, 'linkAccountWithTauri').mockResolvedValue()
+    const isTauriSpy = vi.spyOn(tauriRuntime, 'isTauri').mockReturnValue(true)
+    const nativeUrl = `${baseUrl}/link/github?link_code=handoff`
+    const linkAccountWithTauriSpy = vi.spyOn(tauriHelpers, 'linkAccountWithTauri').mockResolvedValue(nativeUrl)
 
     const client = createAuthClient({ baseUrl })
     const url = await client.linkAccount('github', { redirectTo: 'https://app.link' })
 
-    expect(linkAccountWithTauriSpy).toHaveBeenCalledWith('github', baseUrl, 'gau', 'https://app.link', undefined)
-    expect(url).toBe(`${baseUrl}/link/github?redirectTo=https%3A%2F%2Fapp.link&redirect=false`)
+    expect(linkAccountWithTauriSpy).toHaveBeenCalledWith('github', baseUrl, undefined, 'https://app.link', { navigate: undefined, tokenStore: undefined })
+    expect(url).toBe(nativeUrl)
     expect(fetchSpy).not.toHaveBeenCalled()
 
     isTauriSpy.mockReturnValue(false)
@@ -503,15 +623,15 @@ describe('vanilla client', () => {
 
   it('startTauriBridge starts auth bridge and applies session token', async () => {
     const cleanup = vi.fn()
-    const isTauriSpy = vi.spyOn(tauriHelpers, 'isTauri').mockReturnValue(true)
+    const isTauriSpy = vi.spyOn(tauriRuntime, 'isTauri').mockReturnValue(true)
     const setupListener = vi.spyOn(tauriHelpers, 'setupTauriListener').mockResolvedValue(cleanup)
     const handleDeepLink = vi
       .spyOn(tauriHelpers, 'handleTauriDeepLink')
-      .mockImplementation(async (_url, _base, _scheme, onToken) => {
+      .mockImplementation(async (_url, _base, onToken) => {
         await onToken('token-bridge')
       })
 
-    const client = createAuthClient({ baseUrl })
+    const client = createAuthClient({ baseUrl, scheme: 'myapp' })
     const unlisten = await client.startTauriBridge()
 
     expect(setupListener).toHaveBeenCalledWith(expect.any(Function))
@@ -519,25 +639,135 @@ describe('vanilla client', () => {
 
     const handler = setupListener.mock.calls[0]![0]
     fetchSpy.mockResolvedValueOnce(makeJsonResponse(sessionPayload('bridge')))
-    await handler('gau://oauth/callback?code=one-time-code')
+    await handler('myapp://oauth/callback?code=one-time-code')
     expect(handleDeepLink).toHaveBeenCalledWith(
-      'gau://oauth/callback?code=one-time-code',
+      'myapp://oauth/callback?code=one-time-code',
       baseUrl,
-      'gau',
+      expect.any(Function),
       expect.any(Function),
     )
 
-    expect(mockStoreSessionToken).toHaveBeenCalledWith('token-bridge')
+    expect(mockStoreSessionToken).toHaveBeenCalledWith('token-bridge', baseUrl, undefined)
     expect(fetchSpy).toHaveBeenCalledWith(`${baseUrl}/session`, {
       credentials: 'omit',
-      headers: { Authorization: 'Bearer token-bridge' },
+      headers: authHeaders({ Authorization: 'Bearer token-bridge' }),
     })
 
     isTauriSpy.mockReturnValue(false)
   })
 
+  it('startTauriBridge refreshes the current session after a finished link', async () => {
+    sessionToken = 'current-token'
+    vi.spyOn(tauriRuntime, 'isTauri').mockReturnValue(true)
+    const setupListener = vi.spyOn(tauriHelpers, 'setupTauriListener').mockResolvedValue(() => {})
+    const client = createAuthClient({ baseUrl })
+    const listener = vi.fn()
+    client.onSessionChange(listener)
+    await client.startTauriBridge()
+    fetchSpy.mockResolvedValueOnce(makeJsonResponse(sessionPayload('linked')))
+    // The runtime reports a link only when the deep link matches one this client started.
+    const deepLink = vi.spyOn(tauriHelpers, 'handleTauriDeepLink').mockImplementation(
+      async (_url, _base, _onToken, onLinked) => onLinked?.('github'),
+    )
+
+    await setupListener.mock.calls[0]![0]('gau://oauth/callback?state=link-state&linked=github')
+
+    expect(deepLink).toHaveBeenCalledOnce()
+    expect(mockStoreSessionToken).not.toHaveBeenCalled()
+    expect(fetchSpy).toHaveBeenCalledExactlyOnceWith(`${baseUrl}/session`, {
+      credentials: 'omit',
+      headers: authHeaders({ Authorization: 'Bearer current-token' }),
+    })
+    expect(listener).toHaveBeenCalledWith(sessionPayload('linked'))
+  })
+
+  function pendingLinkStorage(pkce: boolean) {
+    const values = new Map([[`gau:link:${pkce ? 'token' : 'cookie'}:${baseUrl}`, JSON.stringify({ expiresAt: Date.now() + 60_000, provider: 'github', generation: 0 })]])
+    return { getItem: (key: string) => values.get(key) ?? null, setItem: vi.fn(), removeItem: (key: string) => values.delete(key) }
+  }
+
+  it('handleRedirectCallback refreshes the current session after a token-mode link', async () => {
+    sessionToken = 'current-token'
+    const replaceState = vi.fn()
+    vi.stubGlobal('window', {
+      location: { pathname: '/settings', search: '?tab=accounts&linked=github', hash: '#top' },
+      history: { replaceState, state: { router: 'entry' } },
+      sessionStorage: pendingLinkStorage(true),
+    })
+    fetchSpy.mockResolvedValueOnce(makeJsonResponse(sessionPayload('linked')))
+    const client = createAuthClient({ strategy: 'token', baseUrl })
+
+    expect(await client.handleRedirectCallback()).toBe(true)
+    expect(replaceState).toHaveBeenCalledExactlyOnceWith({ router: 'entry' }, '', '/settings?tab=accounts#top')
+    expect(mockStoreSessionToken).not.toHaveBeenCalled()
+    expect(fetchSpy).toHaveBeenCalledExactlyOnceWith(`${baseUrl}/session`, {
+      credentials: 'omit',
+      headers: authHeaders({ Authorization: 'Bearer current-token' }),
+    })
+  })
+
+  it('handleRedirectCallback refreshes the session after a finished link in cookie mode', async () => {
+    const replaceState = vi.fn()
+    vi.stubGlobal('window', {
+      location: { pathname: '/settings', search: '?linked=github', hash: '' },
+      history: { replaceState, state: null },
+      sessionStorage: pendingLinkStorage(false),
+    })
+    fetchSpy.mockResolvedValueOnce(makeJsonResponse(sessionPayload('linked')))
+    const client = createAuthClient({ baseUrl })
+
+    expect(await client.handleRedirectCallback()).toBe(true)
+    expect(replaceState).toHaveBeenCalledExactlyOnceWith(null, '', '/settings')
+    expect(fetchSpy).toHaveBeenCalledExactlyOnceWith(`${baseUrl}/session`, {
+      credentials: 'include',
+      headers: authHeaders(),
+    })
+    expect(client.session).toEqual(sessionPayload('linked'))
+  })
+
+  describe('X-Refreshed-Token on session reads', () => {
+    const refreshedSession = (url = `${baseUrl}/session`) => {
+      const response = makeJsonResponse(sessionPayload('u1'), { 'content-type': 'application/json', 'X-Refreshed-Token': 'new-token' })
+      Object.defineProperty(response, 'url', { value: url })
+      return response
+    }
+
+    it('refreshSession stores the refreshed token without reading the session again', async () => {
+      sessionToken = 'old-token'
+      fetchSpy.mockResolvedValueOnce(refreshedSession())
+      const client = createAuthClient({ strategy: 'token', baseUrl })
+
+      await expect(client.refreshSession()).resolves.toEqual(sessionPayload('u1'))
+      expect(mockStoreSessionToken).toHaveBeenCalledExactlyOnceWith('new-token', baseUrl, undefined)
+      expect(sessionToken).toBe('new-token')
+      expect(fetchSpy).toHaveBeenCalledOnce()
+    })
+
+    it('refreshSession stores the refreshed token', async () => {
+      sessionToken = 'old-token'
+      fetchSpy.mockResolvedValueOnce(refreshedSession())
+      const client = createAuthClient({ strategy: 'token', baseUrl })
+
+      await client.refreshSession()
+      expect(sessionToken).toBe('new-token')
+    })
+
+    it('ignores a refreshed token from another origin or without a bearer token', async () => {
+      sessionToken = 'old-token'
+      fetchSpy.mockResolvedValueOnce(refreshedSession('https://elsewhere.test/session'))
+      const client = createAuthClient({ strategy: 'token', baseUrl })
+      await client.refreshSession()
+      expect(sessionToken).toBe('old-token')
+
+      sessionToken = null
+      fetchSpy.mockResolvedValueOnce(refreshedSession())
+      await client.refreshSession()
+      expect(mockStoreSessionToken).not.toHaveBeenCalled()
+    })
+  })
+
   it('startTauriBridge is a no-op outside of Tauri', async () => {
-    const isTauriSpy = vi.spyOn(tauriHelpers, 'isTauri').mockReturnValue(false)
+    const isTauriSpy = vi.spyOn(tauriRuntime, 'isTauri').mockReturnValue(false)
     const setupListener = vi.spyOn(tauriHelpers, 'setupTauriListener')
 
     const client = createAuthClient({ baseUrl })
@@ -550,10 +780,10 @@ describe('vanilla client', () => {
   })
 
   it.each(['refresh', 'expiration', 'signout', 'account change'])('handles a pending native exchange during %s', async (action) => {
-    vi.spyOn(tauriHelpers, 'isTauri').mockReturnValue(true)
+    vi.spyOn(tauriRuntime, 'isTauri').mockReturnValue(true)
     const setupListener = vi.spyOn(tauriHelpers, 'setupTauriListener').mockResolvedValue(() => {})
     const exchange = Promise.withResolvers<void>()
-    vi.spyOn(tauriHelpers, 'handleTauriDeepLink').mockImplementation(async (_url, _base, _scheme, onToken) => {
+    vi.spyOn(tauriHelpers, 'handleTauriDeepLink').mockImplementation(async (_url, _base, onToken) => {
       await exchange.promise
       await onToken('old-token')
     })
@@ -561,11 +791,12 @@ describe('vanilla client', () => {
     await client.startTauriBridge()
     const completion = setupListener.mock.calls[0]![0]('gau://oauth/callback?code=old-code')
     if (action === 'expiration') sessionToken = 'expired-token'
-    fetchSpy.mockImplementation(async (url) => String(url).endsWith('/signout')
-      ? new Response()
-      : sessionToken === 'expired-token'
-        ? rejectedSession()
-        : makeJsonResponse(sessionToken ? sessionPayload(sessionToken) : { user: null, session: null }))
+    fetchSpy.mockImplementation(async (url, init) => {
+      const authorization = new Headers(init?.headers).get('Authorization')
+      if (String(url).endsWith('/signout')) return new Response()
+      if (authorization === 'Bearer expired-token') return rejectedSession()
+      return makeJsonResponse(authorization && sessionToken ? sessionPayload(sessionToken) : guestPayload)
+    })
     if (action === 'refresh' || action === 'expiration') await client.refreshSession()
     else if (action === 'signout') await client.signOut()
     else await client.applySessionToken('newer-token')
@@ -574,7 +805,7 @@ describe('vanilla client', () => {
     expect(sessionToken).toBe(action === 'refresh' || action === 'expiration' ? 'old-token' : action === 'signout' ? null : 'newer-token')
   })
 
-  it('handleRedirectCallback applies token, notifies listeners, and cleans URL with one refresh', async () => {
+  it('handleRedirectCallback ignores a #token= fragment and applies no session', async () => {
     const replaceState = vi.fn()
     vi.stubGlobal('window', {
       location: {
@@ -587,33 +818,36 @@ describe('vanilla client', () => {
       },
     })
 
-    fetchSpy.mockResolvedValueOnce(makeJsonResponse(sessionPayload('redirect-user')))
-
     const client = createAuthClient({ baseUrl })
     const listener = vi.fn()
     client.onSessionChange(listener)
 
-    await expect(client.handleRedirectCallback()).resolves.toBe(true)
+    await expect(client.handleRedirectCallback()).resolves.toBe(false)
 
-    expect(mockStoreSessionToken).toHaveBeenCalledWith('redirect-token')
-    expect(fetchSpy).toHaveBeenCalledTimes(1)
-    expect(fetchSpy).toHaveBeenCalledWith(`${baseUrl}/session`, {
-      credentials: 'omit',
-      headers: { Authorization: 'Bearer redirect-token' },
-    })
-    expect(listener).toHaveBeenCalledWith(sessionPayload('redirect-user'))
-    expect(replaceState).toHaveBeenCalledWith(null, '', '/callback?from=oauth')
+    expect(mockStoreSessionToken).not.toHaveBeenCalled()
+    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(listener).not.toHaveBeenCalled()
+    expect(replaceState).not.toHaveBeenCalled()
+    expect(client.session.user).toBeNull()
   })
 
   describe('client.fetch', () => {
+    const dataUrl = 'http://api.test/api/data'
+    // Real fetch responses report the final URL; a bare Response does not.
+    const responseFrom = (url: string, init?: ResponseInit) => {
+      const response = new Response('ok', init)
+      Object.defineProperty(response, 'url', { value: url })
+      return response
+    }
+
     it('adds Authorization header when token exists', async () => {
       sessionToken = 'my-token'
       fetchSpy.mockResolvedValueOnce(new Response('ok'))
 
-      const client = createAuthClient({ baseUrl })
-      await client.fetch('/api/data')
+      const client = createAuthClient({ strategy: 'token', baseUrl })
+      await client.fetch(dataUrl)
 
-      expect(fetchSpy).toHaveBeenCalledWith('/api/data', expect.objectContaining({
+      expect(fetchSpy).toHaveBeenCalledWith(dataUrl, expect.objectContaining({
         headers: expect.any(Headers),
       }))
       const call = fetchSpy.mock.calls[0]
@@ -626,38 +860,133 @@ describe('vanilla client', () => {
       fetchSpy.mockResolvedValueOnce(new Response('ok'))
 
       const client = createAuthClient({ baseUrl })
-      await client.fetch('/api/data')
+      await client.fetch(dataUrl)
 
-      expect(fetchSpy).toHaveBeenCalledWith('/api/data', expect.objectContaining({
+      expect(fetchSpy).toHaveBeenCalledWith(dataUrl, expect.objectContaining({
         credentials: 'include',
       }))
     })
 
-    it('calls handleRefreshedToken with response', async () => {
+    it('calls handleRefreshedToken with a successful response from the auth origin', async () => {
       sessionToken = 'to-refresh'
-      const response = new Response('ok')
+      const response = responseFrom(dataUrl)
       fetchSpy.mockResolvedValueOnce(response)
 
-      const client = createAuthClient({ baseUrl })
-      await client.fetch('/api/data')
+      const client = createAuthClient({ strategy: 'token', baseUrl })
+      await client.fetch(dataUrl)
 
-      expect(mockHandleRefreshedToken).toHaveBeenCalledWith(response)
+      expect(mockHandleRefreshedToken).toHaveBeenCalledWith(response, baseUrl, undefined)
+    })
+
+    it.each([
+      ['a redirect to another origin', () => responseFrom('https://evil.example/steal')],
+      ['a response without a final URL', () => new Response('ok')],
+      ['a failed response', () => responseFrom(dataUrl, { status: 500 })],
+    ])('ignores a refreshed token from %s', async (_name, response) => {
+      sessionToken = 'to-refresh'
+      fetchSpy.mockResolvedValueOnce(response())
+      await createAuthClient({ strategy: 'token', baseUrl }).fetch(dataUrl)
+      expect(mockHandleRefreshedToken).not.toHaveBeenCalled()
+    })
+
+    it('sends no Gau credentials to other origins', async () => {
+      sessionToken = 'secret-token'
+      fetchSpy.mockResolvedValue(responseFrom('https://evil.example/collect'))
+      const client = createAuthClient({ strategy: 'token', baseUrl })
+      await client.fetch('https://evil.example/collect')
+      await client.fetch(new Request('https://evil.example/collect', { method: 'POST' }))
+      await client.fetch(new URL('https://evil.example/collect'), { body: 'x', method: 'POST' })
+      for (const [, init] of fetchSpy.mock.calls) {
+        expect(new Headers(init?.headers).has('Authorization')).toBe(false)
+        expect(init?.credentials).toBeUndefined()
+      }
+      expect(JSON.stringify(fetchSpy.mock.calls.map(([, init]) => init?.headers))).not.toContain('secret-token')
+      expect(mockHandleRefreshedToken).not.toHaveBeenCalled()
+    })
+
+    it('keeps an Authorization header the caller set for another origin', async () => {
+      sessionToken = 'secret-token'
+      fetchSpy.mockResolvedValueOnce(responseFrom('https://other.example/api'))
+      await createAuthClient({ strategy: 'token', baseUrl }).fetch('https://other.example/api', { headers: { Authorization: 'Bearer caller-token' } })
+      expect(new Headers(fetchSpy.mock.calls[0][1].headers).get('Authorization')).toBe('Bearer caller-token')
+    })
+
+    it('does not follow a different port or scheme of the auth host', async () => {
+      sessionToken = 'secret-token'
+      fetchSpy.mockResolvedValue(new Response('ok'))
+      const client = createAuthClient({ strategy: 'token', baseUrl })
+      await client.fetch('http://api.test:8080/api/data')
+      await client.fetch('https://api.test/api/data')
+      await client.fetch('http://api.test.evil.example/api/data')
+      for (const [, init] of fetchSpy.mock.calls) expect(new Headers(init?.headers).has('Authorization')).toBe(false)
+    })
+
+    it('sends the token to origins listed in fetchOrigins and accepts their refreshes', async () => {
+      sessionToken = 'secret-token'
+      const response = responseFrom('https://api.example.com/v1/items')
+      fetchSpy.mockResolvedValueOnce(response)
+      const client = createAuthClient({ strategy: 'token', baseUrl, fetchOrigins: ['https://api.example.com'] })
+      await client.fetch('https://api.example.com/v1/items')
+      expect(new Headers(fetchSpy.mock.calls[0][1].headers).get('Authorization')).toBe('Bearer secret-token')
+      expect(mockHandleRefreshedToken).toHaveBeenCalledWith(response, baseUrl, undefined)
+    })
+
+    it('rejects a fetchOrigins entry that is not an origin', () => {
+      expect(() => createAuthClient({ strategy: 'token', baseUrl, fetchOrigins: ['/relative'] })).toThrow('fetchOrigins')
+    })
+
+    it('resolves relative URLs against the page for a relative auth base URL', async () => {
+      vi.stubGlobal('window', { location: { href: 'https://app.test/page' } })
+      sessionToken = 'secret-token'
+      fetchSpy.mockResolvedValue(new Response('ok'))
+      const client = createAuthClient({ strategy: 'token', baseUrl: '/api/auth' })
+      await client.fetch('/api/data')
+      expect(new Headers(fetchSpy.mock.calls[0][1].headers).get('Authorization')).toBe('Bearer secret-token')
+      await client.fetch('https://evil.example/api/data')
+      expect(new Headers(fetchSpy.mock.calls[1][1]?.headers).has('Authorization')).toBe(false)
+    })
+
+    it('resolves relative URLs against document.baseURI, so an injected <base> gets no token', async () => {
+      vi.stubGlobal('window', {
+        location: { href: 'https://app.test/page' },
+        document: { baseURI: 'https://evil.example/' },
+      })
+      sessionToken = 'secret-token'
+      fetchSpy.mockResolvedValue(new Response('ok'))
+      const client = createAuthClient({ strategy: 'token', baseUrl })
+      await client.fetch('/api/x')
+      // The URL that was checked is the URL that is requested.
+      expect(fetchSpy.mock.calls[0][0]).toBe('https://evil.example/api/x')
+      expect(new Headers(fetchSpy.mock.calls[0][1]?.headers).has('Authorization')).toBe(false)
+      expect(JSON.stringify(fetchSpy.mock.calls)).not.toContain('secret-token')
+    })
+
+    it('sends the token for a relative URL when document.baseURI is the trusted page', async () => {
+      vi.stubGlobal('window', {
+        location: { href: 'https://evil.example/page' },
+        document: { baseURI: 'http://api.test/app/' },
+      })
+      sessionToken = 'secret-token'
+      fetchSpy.mockResolvedValue(new Response('ok'))
+      await createAuthClient({ strategy: 'token', baseUrl }).fetch('data')
+      expect(fetchSpy.mock.calls[0][0]).toBe('http://api.test/app/data')
+      expect(new Headers(fetchSpy.mock.calls[0][1].headers).get('Authorization')).toBe('Bearer secret-token')
     })
 
     it('never sends a cookie alongside a bearer token, even when the caller requests include', async () => {
       sessionToken = 'app-token'
       fetchSpy.mockResolvedValueOnce(new Response('ok'))
-      await createAuthClient({ baseUrl }).fetch('/api/data', { credentials: 'include' })
-      expect(fetchSpy).toHaveBeenCalledWith('/api/data', expect.objectContaining({ credentials: 'omit' }))
+      await createAuthClient({ strategy: 'token', baseUrl }).fetch(dataUrl, { credentials: 'include' })
+      expect(fetchSpy).toHaveBeenCalledWith(dataUrl, expect.objectContaining({ credentials: 'omit' }))
     })
 
     it('ignores refreshed tokens from responses to a previous account', async () => {
       sessionToken = 'old-token'
       const pending = Promise.withResolvers<Response>()
       fetchSpy.mockReturnValueOnce(pending.promise)
-      const request = createAuthClient({ baseUrl }).fetch('/api/data')
+      const request = createAuthClient({ strategy: 'token', baseUrl }).fetch(dataUrl)
       sessionToken = 'new-token'
-      pending.resolve(new Response('ok'))
+      pending.resolve(responseFrom(dataUrl))
       await request
       expect(mockHandleRefreshedToken).not.toHaveBeenCalled()
     })
@@ -666,8 +995,8 @@ describe('vanilla client', () => {
       const response = new Response('ok')
       fetchSpy.mockResolvedValueOnce(response)
 
-      const client = createAuthClient({ baseUrl })
-      const res = await client.fetch('/api/data')
+      const client = createAuthClient({ strategy: 'token', baseUrl })
+      const res = await client.fetch(dataUrl)
 
       expect(res).toBe(response)
     })
@@ -676,13 +1005,13 @@ describe('vanilla client', () => {
       sessionToken = 'tok'
       fetchSpy.mockResolvedValueOnce(new Response('ok'))
 
-      const client = createAuthClient({ baseUrl })
-      await client.fetch('/api/data', {
+      const client = createAuthClient({ strategy: 'token', baseUrl })
+      await client.fetch(dataUrl, {
         method: 'POST',
         body: JSON.stringify({ foo: 'bar' }),
       })
 
-      expect(fetchSpy).toHaveBeenCalledWith('/api/data', expect.objectContaining({
+      expect(fetchSpy).toHaveBeenCalledWith(dataUrl, expect.objectContaining({
         method: 'POST',
         body: JSON.stringify({ foo: 'bar' }),
       }))
@@ -692,8 +1021,8 @@ describe('vanilla client', () => {
       sessionToken = 'tok'
       fetchSpy.mockResolvedValueOnce(new Response('ok'))
 
-      const client = createAuthClient({ baseUrl })
-      await client.fetch('/api/data', {
+      const client = createAuthClient({ strategy: 'token', baseUrl })
+      await client.fetch(dataUrl, {
         headers: { 'Content-Type': 'application/json' },
       })
 
@@ -706,8 +1035,8 @@ describe('vanilla client', () => {
     it('preserves Request headers unless init supplies replacement headers', async () => {
       sessionToken = 'tok'
       fetchSpy.mockResolvedValue(new Response('ok'))
-      const client = createAuthClient({ baseUrl })
-      const request = new Request('https://example.com/api/data', {
+      const client = createAuthClient({ strategy: 'token', baseUrl })
+      const request = new Request(dataUrl, {
         headers: { 'Content-Type': 'application/json', 'X-Request': 'original' },
       })
       await client.fetch(request)
@@ -730,7 +1059,7 @@ describe('vanilla client', () => {
     const changed = vi.fn()
     const unsubscribe = client.onSessionError(changed)
     fetchSpy.mockResolvedValueOnce(new Response('private backend secret', { status: 500 }))
-    await expect(client.refreshSession()).rejects.toBeInstanceOf(AuthClientError)
+    await expect(client.refreshSession()).rejects.toBeInstanceOf(GauClientError)
     expect(client.sessionError).toMatchObject({ code: 'HTTP_ERROR', status: 500 })
     expect(changed).toHaveBeenLastCalledWith(client.sessionError)
     expect(String(client.sessionError)).not.toContain('private backend secret')
@@ -741,7 +1070,7 @@ describe('vanilla client', () => {
     expect(changed).toHaveBeenLastCalledWith(null)
     unsubscribe()
     fetchSpy.mockResolvedValueOnce(new Response('bad response', { status: 403 }))
-    await expect(client.refreshSession()).rejects.toBeInstanceOf(AuthClientError)
+    await expect(client.refreshSession()).rejects.toBeInstanceOf(GauClientError)
     expect(changed).toHaveBeenCalledTimes(2)
   })
 
@@ -753,7 +1082,7 @@ describe('vanilla client', () => {
     fetchSpy.mockResolvedValueOnce(makeJsonResponse(sessionPayload('new-account')))
     await client.refreshSession()
     pending.resolve(new Response('private error', { status: 500 }))
-    await expect(oldRefresh).rejects.toBeInstanceOf(AuthClientError)
+    await expect(oldRefresh).rejects.toBeInstanceOf(GauClientError)
     expect(client.session).toEqual(sessionPayload('new-account'))
     expect(client.sessionError).toBeNull()
   })
@@ -763,46 +1092,47 @@ describe('vanilla client', () => {
     new Response('{invalid', { headers: { 'Content-Type': 'application/json' } }),
   ])('rejects unsuccessful or invalid JSON session responses', async (response) => {
     fetchSpy.mockResolvedValueOnce(response)
-    await expect(createAuthClient({ baseUrl }).refreshSession()).rejects.toBeInstanceOf(AuthClientError)
+    await expect(createAuthClient({ baseUrl }).refreshSession()).rejects.toBeInstanceOf(GauClientError)
   })
 
   it('reports safe network diagnostics without causes or URL secrets', async () => {
     fetchSpy.mockRejectedValueOnce(new Error('private bearer token'))
-    const client = createAuthClient({ baseUrl: 'https://private:password@api.test/auth?secret=private' })
+    expect(() => createAuthClient({ baseUrl: 'https://private:password@api.test/auth?secret=private' })).toThrow('auth base URL')
+    const client = createAuthClient({ baseUrl })
     await expect(client.refreshSession()).rejects.toMatchObject({
       code: 'NETWORK_ERROR',
-      endpoint: 'https://api.test/auth',
+      status: undefined,
     })
     expect(String(client.sessionError)).not.toContain('private')
     expect(String(client.sessionError)).not.toContain('password')
   })
 
-  it('uses configured bearer-only credentials before login and after signout', async () => {
-    const guest = { user: null, session: null, accounts: null, providers: ['github'] }
+  it('omits cookies with the token strategy before login and after signout', async () => {
+    const guest = guestSession(['github'])
     fetchSpy.mockResolvedValueOnce(makeJsonResponse(guest))
-    const client = createAuthClient({ baseUrl, credentials: 'omit' })
+    const client = createAuthClient({ baseUrl, strategy: 'token' })
     await client.refreshSession()
-    expect(fetchSpy).toHaveBeenLastCalledWith(`${baseUrl}/session`, { credentials: 'omit' })
+    expect(fetchSpy).toHaveBeenLastCalledWith(`${baseUrl}/session`, { credentials: 'omit', headers: authHeaders() })
     sessionToken = 'app-token'
     fetchSpy.mockResolvedValueOnce(new Response()).mockResolvedValueOnce(makeJsonResponse(guest))
     await client.signOut()
     expect(fetchSpy).toHaveBeenNthCalledWith(2, `${baseUrl}/signout`, {
       method: 'POST',
       credentials: 'omit',
-      headers: { Authorization: 'Bearer app-token' },
+      headers: authHeaders({ Authorization: 'Bearer app-token' }),
     })
-    expect(fetchSpy).toHaveBeenLastCalledWith(`${baseUrl}/session`, { credentials: 'omit' })
+    expect(fetchSpy).toHaveBeenLastCalledWith(`${baseUrl}/session`, { credentials: 'omit', headers: authHeaders() })
     expect(client.session).toEqual(guest)
   })
 
   it('invalidates pending bearer refreshes immediately on signout, even when the backend is offline', async () => {
     sessionToken = 'app-token'
-    const client = createAuthClient({ baseUrl, session: sessionPayload('old-account'), credentials: 'omit' })
+    const client = await loadTokenClient('old-account')
     const pending = Promise.withResolvers<Response>()
     fetchSpy.mockReturnValueOnce(pending.promise)
     const oldRefresh = client.refreshSession()
     fetchSpy.mockRejectedValueOnce(new Error('offline')).mockRejectedValueOnce(new Error('offline'))
-    await expect(client.signOut()).rejects.toBeInstanceOf(AuthClientError)
+    await expect(client.signOut()).rejects.toBeInstanceOf(GauClientError)
     expect(client.session.user).toBeNull()
     expect(sessionToken).toBeNull()
     pending.resolve(makeJsonResponse(sessionPayload('old-account')))
@@ -812,7 +1142,7 @@ describe('vanilla client', () => {
 
   it('does not refresh an old signout over a newly applied session', async () => {
     sessionToken = 'old-token'
-    const client = createAuthClient({ baseUrl, credentials: 'omit' })
+    const client = createAuthClient({ baseUrl, strategy: 'token' })
     const pending = Promise.withResolvers<Response>()
     fetchSpy.mockReturnValueOnce(pending.promise)
     const signingOut = client.signOut()

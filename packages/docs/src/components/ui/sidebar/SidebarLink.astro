@@ -1,0 +1,59 @@
+---
+/**
+ * SidebarLink — a leaf row: `<a class="nb-sidebar-link">Label</a>`, with an
+ * inner span only when an icon, a badge or the `leading` slot needs one. The row's
+ * styling is the `nb-sidebar-link` class in `src/styles/globals.css`
+ * ("Sidebar rows").
+ */
+import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
+import { cn } from "@/lib/cn";
+import type { HTMLAttributes } from "astro/types";
+import { Badge } from "@/components/ui/badge";
+import type { SidebarBadge } from "@cloudflare/nimbus-docs/types";
+import { withBase } from "@cloudflare/nimbus-docs/runtime";
+import { sidebarIcons } from "./icons";
+
+interface Props extends HTMLAttributes<"a"> {
+  label: string;
+  href: string;
+  isCurrent?: boolean;
+  badge?: SidebarBadge;
+}
+
+const { label, href, isCurrent, badge, class: className, ...attrs } = Astro.props;
+const resolvedHref = withBase(href, import.meta.env.BASE_URL);
+const hasLeading = Astro.slots.has("leading");
+const icon = sidebarIcons[href.replace(/\/$/, "")];
+const [lightIcon, darkIcon] = Array.isArray(icon) ? icon : [icon];
+const iconClass = cn(
+  "size-4.5 shrink-0",
+  // These collections fill the whole box, while the others leave a margin.
+  icon === "discord" ? "scale-90" : lightIcon && !/^(ph|material-icon-theme|vscode-icons):/.test(lightIcon) && "scale-80",
+);
+const plain = !hasLeading && !badge && !icon;
+---
+
+<a
+  href={resolvedHref}
+  aria-current={isCurrent ? "page" : undefined}
+  data-nb-sidebar-link
+  class={cn("nb-sidebar-link", className)}
+  {...attrs}
+>
+  {plain ? (
+    label
+  ) : (
+    <Fragment>
+      <slot name="leading" />
+      {lightIcon && <Icon name={lightIcon} aria-hidden="true" class={cn(iconClass, darkIcon && "in-data-[mode=dark]:hidden")} />}
+      {darkIcon && <Icon name={darkIcon} aria-hidden="true" class={cn(iconClass, "hidden in-data-[mode=dark]:block")} />}
+      <span class="break-words">{label}</span>
+      {badge &&
+        (typeof badge === "string" ? (
+          <Badge text={badge} />
+        ) : (
+          <Badge text={badge.text} variant={badge.variant} />
+        ))}
+    </Fragment>
+  )}
+</a>

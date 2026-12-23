@@ -3,10 +3,11 @@ import { createAuth } from '@rttnd/gau'
 import { MemoryAdapter } from '@rttnd/gau/adapters/memory'
 import { Discord, Facebook, GitHub, Google, Microsoft } from '@rttnd/gau/oauth'
 import { MarkoRunAuth } from '@rttnd/gau/marko-run'
+import { lastUsedProvider } from '@rttnd/gau/plugins/lastUsedProvider'
+import { roles } from '@rttnd/gau/plugins/roles'
 
-const auth = createAuth({
+export const auth = createAuth({
   adapter: MemoryAdapter(),
-  errorRedirect: '/auth/error',
   providers: [
     GitHub({
       clientId: process.env.AUTH_GITHUB_ID ?? '',
@@ -18,7 +19,9 @@ const auth = createAuth({
     Discord({ clientId: process.env.AUTH_DISCORD_ID ?? '', clientSecret: process.env.AUTH_DISCORD_SECRET ?? '' }),
   ],
   jwt: {
-    secret: process.env.AUTH_SECRET ?? (import.meta.env.DEV ? 'local-example-secret-change-before-deploying' : ''),
+    secret: process.env.AUTH_SECRET!,
   },
+  plugins: [roles(), lastUsedProvider()],
+  errorRedirect: '/auth/error',
 })
 export const gau = MarkoRunAuth(auth)

@@ -1,158 +1,97 @@
 ---
 title: Middleware
-description: Composable server middleware for sessions in SvelteKit and SolidStart.
+description: Attach sessions to requests and refresh them in framework middleware.
 ---
 
-import { Tabs, TabItem, Aside } from '@astrojs/starlight/components'
+import { Tabs, TabItem } from '@/components'
 
-`gau` provides composable middleware helpers for framework integrations. Use what you need.
-
-## Auth middleware
-
-The base middleware attaches two methods to your request context:
-
-- **`getSession()`** - Returns client-safe session data.
-- **`getServerSession()`** - Returns the full session including OAuth tokens.
+Middleware refreshes the session once it is past half its lifetime, as set by [`session.refresh`](/guides/configuration/#sessionrefresh). In SvelteKit, Solid, Marko and Astro, it also adds `getSession()` and `getServerSession()` to the request's locals or context.
 
 <Tabs syncKey="framework">
   <TabItem label="SvelteKit">
-    `SvelteKitAuth` returns a `handle` hook that sets up `locals.getSession()`:
+    Export `handle` from `SvelteKitAuth(auth)`. See [SvelteKit](/integrations/sveltekit/) for the full setup.
 
-    ```ts title="hooks.server.ts"
-    export { handle } from './routes/api/auth/[...gau]/+server'
-    ```
+    ```ts title="src/hooks.server.ts"
+    import { gau } from '$lib/server/auth'
 
-    Now you can use `locals.getSession()` in load functions, endpoints, and remote functions.
-  </TabItem>
-
-  <TabItem label="SolidStart">
-    Use `authMiddleware` to attach `locals.getSession`. The first argument controls preloading:
-
-    ```ts title="middleware.ts"
-    import { authMiddleware } from '@rttnd/gau/solidstart'
-    import { createMiddleware } from '@solidjs/start/middleware'
-    import { auth } from './server/auth'
-
-    export default createMiddleware({
-      onRequest: [
-        authMiddleware(true, auth),
-      ],
-    })
-    ```
-
-    Options for the first argument:
-    - `true` - Preload session on all routes
-    - `false` - Lazy load (resolve on first `getSession()` call)
-    - `['/dashboard', '/settings']` - Preload only on specific paths
-  </TabItem>
-</Tabs>
-
-### getSession vs getServerSession
-
-Use `getSession()` for data that will be serialized to the browser:
-
-```ts title="src/api/session.ts"
-const session = await locals.getSession()
-return { session }
-```
-
-Use `getServerSession()` only on the server, like when you need OAuth tokens:
-
-```ts title="src/api/github.ts"
-const { accounts } = await locals.getServerSession()
-const githubAccount = accounts?.find(a => a.provider === 'github')
-
-if (githubAccount?.accessToken) {
-  const res = await fetch('https://api.github.com/user/repos', {
-    headers: { Authorization: `Bearer ${githubAccount.accessToken}` }
-  })
-}
-```
-
-### Eager vs Lazy Loading
-
-<Tabs syncKey="framework">
-  <TabItem label="SvelteKit">
-    SvelteKit is lazy by default.
-  </TabItem>
-
-  <TabItem label="SolidStart">
-    The `pathsToPreLoad` parameter controls **when** the session is validated:
-
-    **Eager (preload):** Session is validated immediately during middleware, before your route runs.
-    ```ts
-    // Session already resolved when getSession() is called
-    const session = await event.locals.getSession() // instant, cached
-    ```
-
-    **Lazy:** Session validation is deferred until `getSession()` is first called.
-    ```ts
-    // Validation happens here, on first call
-    const session = await event.locals.getSession()
-    // Subsequent calls return the cached result
-    const again = await event.locals.getSession() // instant, same promise
-    ```
-
-    <Aside type="note">
-      Both modes memoize the result, so calling `getSession()` multiple times (e.g., in layout + page) only validates once.
-    </Aside>
-
-    **When to use each:**
-
-    | Scenario | Recommendation |
-    |----------|----------------|
-    | Protected routes (`/dashboard`, `/settings`) | **Eager** - you'll need the session anyway |
-    | Public routes (`/`, `/about`, `/pricing`) | **Lazy** - skip validation if page never checks auth |
-    | API routes that always check auth | **Eager** - avoid latency in the handler |
-  </TabItem>
-</Tabs>
-
-## Refresh middleware
-
-The Refresh middleware adds automatic session refresh:
-- Reads the token from **Cookie** first, then **Authorization: Bearer**
-- Refreshes if past the threshold, or every request
-- Responds appropriately:
-  - **Cookie**: `Set-Cookie` header
-  - **Bearer**: `X-Refreshed-Token` header (for Tauri/mobile)
-
-<Tabs syncKey="framework">
-  <TabItem label="SvelteKit">
-    ```ts title="hooks.server.ts"
-    import { sequence } from '@sveltejs/kit/hooks'
-    import { handle as authHandle } from './routes/api/auth/[...gau]/+server'
-    import { createRefreshHandle } from '@rttnd/gau/sveltekit'
-    import { auth } from '$lib/server/auth'
-
-    export const handle = sequence(
-      authHandle,
-      createRefreshHandle(auth, { threshold: 0.5 }),
-    )
+    export const { handle } = gau
     ```
   </TabItem>
+  <TabItem label="Solid">
+    Put `middleware` from `SolidAuth(auth)` before your API routes. See [Solid](/integrations/solid/) for the full setup.
 
-  <TabItem label="SolidStart">
-    ```ts title="middleware.ts"
-    import { authMiddleware, refreshMiddleware } from '@rttnd/gau/solidstart'
-    import { createMiddleware } from '@solidjs/start/middleware'
-    import { auth } from './server/auth'
+    ```ts title="src/middleware.ts"
+    import { createAPIHandler } from 'filesystem-routing/api'
+    import routes from 'virtual:file-routes'
+    import { gau } from './server/auth'
 
-    export default createMiddleware({
-      onRequest: [
-        authMiddleware(true, auth),
-        refreshMiddleware(auth, { threshold: 0.5 }),
-      ],
-    })
+    export default [
+      gau.middleware,
+      createAPIHandler(routes),
+    ]
+    ```
+  </TabItem>
+  <TabItem label="Marko">
+    Use `middleware` from `MarkoRunAuth(auth)`. See [Marko](/integrations/marko/) for the full setup.
+
+    ```ts title="src/routes/+middleware.ts"
+    import { gau } from '../server/auth'
+
+    export default Run.ALL(gau.middleware)
+    ```
+  </TabItem>
+  <TabItem label="Astro">
+    Export `onRequest` from `AstroAuth(auth)`. See [Astro](/integrations/astro/) for the full setup.
+
+    ```ts title="src/middleware.ts"
+    import { gau } from './server/auth'
+
+    export const onRequest = gau.onRequest
+    ```
+  </TabItem>
+  <TabItem label="Bun.serve">
+    `Bun.serve` has no middleware. Wrap each page handler with `refresh` from `createWebAuth(auth)`, and read the session with `gau.getSession(request)`. See [Bun.serve](/integrations/bun-serve/) for the full setup.
+
+    ```ts title="src/index.ts"
+    const page = (render: (request: Request) => Response | Promise<Response>) =>
+      (request: Request) => gau.refresh(request, () => render(request))
+    ```
+  </TabItem>
+  <TabItem label="Elysia">
+    Wrap each page handler with `refresh` from `createWebAuth(auth)`, and read the session with `gau.getSession(request)`. See [Elysia](/integrations/elysia/) for the full setup.
+
+    ```ts title="src/index.ts"
+    const page = (render: (request: Request) => Response | Promise<Response>) =>
+      ({ request }: { request: Request }) => gau.refresh(request, () => render(request))
     ```
   </TabItem>
 </Tabs>
 
-**Options:**
-- `threshold` - Only refresh if past this fraction of TTL (0-1). Example: `0.5` = refresh after 50% of session lifetime.
-- `ttl` - Override the TTL for the new token.
+For any other server, `createWebAuth(auth)` from `@rttnd/gau` gives you the [same pieces](/reference/core-api/#createwebauth) to call yourself.
 
-### Token-based clients
+## Reading the session
 
-If your app uses bearer tokens instead of cookies, the server middleware sends refreshed tokens via the `X-Refreshed-Token` header. Use the `fetch` method from `useAuth()` to handle this automatically.
+`getSession()` returns the client-safe session, which you can pass to the browser. `getServerSession()` returns the full session, including linked accounts' provider access and refresh tokens, or `null` when nobody is signed in. Use it only in server code and never send it to the browser. See [Reading the session](/guides/session-management/#reading-the-session) for the shape.
 
-See the [Integrations](/integrations#fetch) page for details.
+Both functions read the session once per request and cache the result.
+
+## Session refresh
+
+When a request carries a session that is past half its [lifetime](/guides/configuration/#sessionttl), the middleware issues a new token with the same claims and a full lifetime:
+
+- If the session came from the cookie, the response sets a new cookie.
+- If it came from an `Authorization: Bearer` header, the new token is sent in the `X-Refreshed-Token` response header. gau's clients store it automatically.
+
+The middleware skips the refresh when:
+
+- `session.refresh` is `false`,
+- the request is for one of gau's own routes. `GET /session` refreshes the session itself with the same settings, so the middleware leaves it alone,
+- the session is invalid, expired or revoked,
+- the session doesn't expire and you haven't set `session.refresh.ttl`,
+- your route already set or cleared the session cookie, for example by signing the user in or out.
+
+A response that carries a refreshed session gets `Cache-Control: private, no-store`, and any `CDN-Cache-Control` and `Surrogate-Control` headers are removed, so a shared cache never stores one user's token for another.
+
+A response with `X-Refreshed-Token` also lists it in `Access-Control-Expose-Headers`, so a frontend on another origin can read it when your API allows that origin with CORS.
+
+To refresh later, or not at all, set [`session.refresh`](/guides/configuration/#sessionrefresh) in `createAuth`. It applies to the middleware and to `GET /session` alike.

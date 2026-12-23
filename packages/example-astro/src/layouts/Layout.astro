@@ -1,6 +1,7 @@
 ---
 import { ClientRouter } from 'astro:transitions';
 import AuthIsland from '../components/AuthIsland.svelte';
+import { auth } from '../server/auth';
 import '../../../example-shared/styles.css';
 const session = await Astro.locals.getSession();
 ---
@@ -22,7 +23,7 @@ const session = await Astro.locals.getSession();
           <a href="/protected" data-astro-reload aria-current={Astro.url.pathname === '/protected' ? 'page' : undefined}>Protected page ↗</a>
         </nav>
       </header>
-      <AuthIsland session={session} client:load transition:persist="auth-status" />
+      <AuthIsland session={session} lastUsedProvider={auth.getLastUsedProvider(Astro.request)} client:load transition:persist="auth-status" />
       <main><slot /></main>
     </div>
   </body>

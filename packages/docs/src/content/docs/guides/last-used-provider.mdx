@@ -1,0 +1,271 @@
+---
+title: Last used provider
+description: Show the provider a user last used to sign in.
+---
+
+import { Tabs, TabItem } from '@/components'
+
+The last used provider plugin remembers which provider a user last signed in with, so your sign-in page can mark it.
+
+## Set up the server
+
+Add the plugin to `createAuth`:
+
+```ts title="src/lib/server/auth.ts"
+import { createAuth } from '@rttnd/gau'
+import { lastUsedProvider } from '@rttnd/gau/plugins/lastUsedProvider'
+
+export const auth = createAuth({
+  // adapter, providers and jwt
+  plugins: [lastUsedProvider()],
+})
+```
+
+On every successful sign-in, the plugin sets the `gau-last-provider` cookie to the provider ID. Linking an account doesn't change it. Page scripts can read the cookie, and it stays after sign-out.
+
+Options:
+
+- `cookieName`: defaults to `gau-last-provider`. It can't start with a gau auth cookie prefix such as `__Host-gau-`, `__Secure-gau-` or `__gau-`.
+- `maxAge`: the cookie lifetime in seconds, a positive whole number. Defaults to one year.
+
+`auth.getLastUsedProvider(request)` reads the cookie on the server. It returns `null` when the cookie is missing or names a provider that isn't configured.
+
+## Set up the client
+
+Add `lastUsedProviderClient` to your auth client. If you set `cookieName` on the server, pass the same name to the client plugin.
+
+With server rendering, read the value on the server and pass it to the client plugin as `initial`. The client then starts with exactly that value, so the first render matches the server. Without `initial`, the client reads the cookie and then local storage. That works for apps without server rendering, but a server-rendered page would show the badge only on the client and fail to hydrate.
+
+<Tabs syncKey="framework">
+  <TabItem label="SvelteKit">
+    ```ts title="src/routes/+layout.server.ts"
+    import { auth } from '$lib/server/auth'
+
+    export function load({ request }) {
+      return { lastUsedProvider: auth.getLastUsedProvider(request) }
+    }
+    ```
+
+    ```svelte title="src/routes/+layout.svelte"
+    <script lang="ts">
+      import { createSvelteAuth } from '@rttnd/gau/client/svelte'
+      import { lastUsedProviderClient } from '@rttnd/gau/plugins/lastUsedProvider/client'
+      import type { auth as serverAuth } from '$lib/server/auth'
+
+      let { data, children } = $props()
+      createSvelteAuth<typeof serverAuth>({
+        plugins: {
+          lastUsedProvider: lastUsedProviderClient({ initial: data.lastUsedProvider }),
+        },
+      })
+    </script>
+
+    {@render children()}
+    ```
+  </TabItem>
+  <TabItem label="Solid">
+    Read the value in a server function:
+
+    ```ts title="src/server/session.ts"
+    import { query } from '@solidjs/router'
+    import { getRequestEvent } from '@solidjs/web'
+    import { auth } from './auth'
+
+    export const getLastUsedProvider = query(async () => {
+      'use server'
+      const event = getRequestEvent()
+      if (!event)
+        throw new Error('Missing request event')
+      return auth.getLastUsedProvider(event.request)
+    }, 'lastUsedProvider')
+    ```
+
+    Then wait for it before you render `AuthProvider`:
+
+    ```tsx title="src/App.tsx"
+    import type { ParentProps } from 'solid-js'
+    import type { Auth } from '~/server/auth'
+    import { AuthProvider } from '@rttnd/gau/client/solid'
+    import { lastUsedProviderClient } from '@rttnd/gau/plugins/lastUsedProvider/client'
+    import { createSignal, Loading, Show } from 'solid-js'
+    import { getLastUsedProvider, getSession } from '~/server/session'
+
+    function AppContent(props: ParentProps) {
+      const [session] = createSignal(() => getSession(), { deferStream: true })
+      const [lastUsed] = createSignal(() => getLastUsedProvider(), { deferStream: true })
+
+      return (
+        <Loading fallback={<p>Loading session…</p>}>
+          <Show when={lastUsed() !== undefined}>
+            <AuthProvider<Auth>
+              session={session}
+              plugins={{ lastUsedProvider: lastUsedProviderClient({ initial: lastUsed() }) }}
+            >
+              {props.children}
+            </AuthProvider>
+          </Show>
+        </Loading>
+      )
+    }
+    ```
+
+    If you pass your own `client` to `AuthProvider`, add the plugin to that client instead.
+  </TabItem>
+  <TabItem label="Marko">
+    You don't need the client plugin. Read the value in the page's handler and pass it to the page:
+
+    ```ts title="src/routes/+handler.ts"
+    import { auth, gau } from '../server/auth'
+
+    export const GET = Run.GET(async (ctx, next) => next({
+      session: await gau.getSession(ctx.request),
+      lastUsedProvider: auth.getLastUsedProvider(ctx.request),
+    }))
+    ```
+  </TabItem>
+  <TabItem label="Astro">
+    A page that renders its own sign-in links doesn't need the client plugin. For a badge in an island, read the value in the page and pass it to the island:
+
+    ```astro title="src/pages/index.astro"
+    ---
+    import AuthIsland from '../components/AuthIsland.svelte'
+    import { auth } from '../server/auth'
+
+    const session = await Astro.locals.getSession()
+    const lastUsedProvider = auth.getLastUsedProvider(Astro.request)
+    ---
+
+    <AuthIsland session={session} lastUsedProvider={lastUsedProvider} client:load />
+    ```
+
+    In the island, pass `plugins={{ lastUsedProvider: lastUsedProviderClient({ initial: lastUsedProvider }) }}` to `AuthProvider`.
+  </TabItem>
+  <TabItem label="Vanilla">
+    ```ts title="src/client/auth.ts"
+    import type { auth as serverAuth } from '../server/auth'
+    import { createAuthClient } from '@rttnd/gau/client/vanilla'
+    import { lastUsedProviderClient } from '@rttnd/gau/plugins/lastUsedProvider/client'
+
+    export const auth = createAuthClient<typeof serverAuth>({
+      baseUrl: '/api/auth',
+      plugins: { lastUsedProvider: lastUsedProviderClient() },
+    })
+    ```
+  </TabItem>
+  <TabItem label="Bun.serve">
+    If your server renders the sign-in links, you don't need the client plugin. Otherwise, add it to the [vanilla client](/integrations/vanilla/), as in the Vanilla tab.
+  </TabItem>
+  <TabItem label="Elysia">
+    If your server renders the sign-in links, you don't need the client plugin. Otherwise, add it to the [vanilla client](/integrations/vanilla/), as in the Vanilla tab.
+  </TabItem>
+</Tabs>
+
+## Show a badge
+
+<Tabs syncKey="framework">
+  <TabItem label="SvelteKit">
+    Plugin state is a property:
+
+    ```svelte
+    <script lang="ts">
+      import { useAuth } from '@rttnd/gau/client/svelte'
+      import type { auth as serverAuth } from '$lib/server/auth'
+
+      const auth = useAuth<typeof serverAuth>()
+    </script>
+
+    <button onclick={() => auth.signIn('github')}>
+      GitHub
+      {#if auth.lastUsedProvider === 'github'}<span>Last used</span>{/if}
+    </button>
+    ```
+  </TabItem>
+  <TabItem label="Solid">
+    Plugin state is an accessor:
+
+    ```tsx
+    import { useAuth } from '@rttnd/gau/client/solid'
+    import type { auth as serverAuth } from '~/server/auth'
+
+    export function GitHubButton() {
+      const auth = useAuth<typeof serverAuth>()
+      return (
+        <button onClick={() => auth.signIn('github')}>
+          GitHub {auth.lastUsedProvider() === 'github' && <span>Last used</span>}
+        </button>
+      )
+    }
+    ```
+  </TabItem>
+  <TabItem label="Marko">
+    ```marko title="src/routes/+page.marko"
+    <a href="/api/auth/github?redirectTo=/">
+      GitHub
+      <if=$global.data.lastUsedProvider === "github">
+        <span>Last used</span>
+      </if>
+    </a>
+    ```
+  </TabItem>
+  <TabItem label="Astro">
+    ```astro title="src/pages/login.astro"
+    ---
+    import { auth } from '../server/auth'
+
+    export const prerender = false
+
+    const lastUsedProvider = auth.getLastUsedProvider(Astro.request)
+    ---
+
+    <a href="/api/auth/github?redirectTo=/" data-astro-reload>
+      GitHub {lastUsedProvider === 'github' && <span>Last used</span>}
+    </a>
+    ```
+
+    In a Svelte or Solid island, use the code from that tab.
+  </TabItem>
+  <TabItem label="Vanilla">
+    Plugin state is a property of the client:
+
+    ```ts title="src/client/login.ts"
+    import { auth } from './auth'
+
+    const badge = document.querySelector<HTMLElement>('#github-badge')!
+
+    function render() {
+      badge.hidden = auth.lastUsedProvider !== 'github'
+    }
+
+    auth.onPluginStateChange(render)
+    render()
+    ```
+  </TabItem>
+  <TabItem label="Bun.serve">
+    ```ts title="src/index.ts"
+    import { auth, gau } from './auth'
+
+    const login = page((request) => {
+      const badge = auth.getLastUsedProvider(request) === 'github' ? '<span>Last used</span>' : ''
+      return new Response(`<a href="/api/auth/github?redirectTo=/">GitHub ${badge}</a>`, {
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      })
+    })
+    ```
+
+    `page` is the wrapper from the [Bun.serve](/integrations/bun-serve/#add-the-middleware) setup.
+  </TabItem>
+  <TabItem label="Elysia">
+    ```ts title="src/index.ts"
+    import { auth, gau } from './auth'
+
+    const login = page((request) => {
+      const badge = auth.getLastUsedProvider(request) === 'github' ? '<span>Last used</span>' : ''
+      return new Response(`<a href="/api/auth/github?redirectTo=/">GitHub ${badge}</a>`, {
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      })
+    })
+    ```
+
+    `page` is the wrapper from the [Elysia](/integrations/elysia/#add-the-middleware) setup.
+  </TabItem>
+</Tabs>

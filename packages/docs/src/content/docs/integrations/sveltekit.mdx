@@ -3,119 +3,124 @@ title: SvelteKit
 description: How to integrate gau with SvelteKit.
 ---
 
-import { Steps, Tabs, TabItem } from '@astrojs/starlight/components'
-import FileTree from 'starlight-plugin-icons/components/FileTree.astro'
-import Aside from 'starlight-plugin-icons/components/Aside.astro'
+import { Steps, FileTree, Aside } from '@/components'
 
-This guide shows how to integrate `gau` with SvelteKit, using Drizzle (SQLite or PostgreSQL) and GitHub as examples.
+This guide adds gau to a SvelteKit app, using GitHub as the example provider. It assumes you have a `createAuth` setup from [Getting started](/guides/getting-started/). For a persistent database, see [Drizzle](/adapters/drizzle/). Options and client APIs shared by all integrations are described in [Framework integrations](/integrations/).
 
 <br />
 
 <Steps>
-1. ##### Follow the basic setup
+1. ##### Create the auth file
 
-    Complete the [Getting Started](/guides/getting-started) guide.
+    Put your `createAuth` call in `src/lib/server/auth.ts`, so SvelteKit keeps it out of the browser bundle, and wrap it with `SvelteKitAuth`:
 
-    Complete the [Drizzle](/adapters/drizzle) guide:
+    ```ts title="src/lib/server/auth.ts"
+    import { AUTH_GITHUB_ID, AUTH_GITHUB_SECRET, AUTH_SECRET } from '$env/static/private'
+    import { createAuth } from '@rttnd/gau'
+    import { MemoryAdapter } from '@rttnd/gau/adapters/memory'
+    import { GitHub } from '@rttnd/gau/oauth'
+    import { SvelteKitAuth } from '@rttnd/gau/sveltekit'
 
-      1. Set up your schema in `src/lib/server/db/schema.ts`
-      2. Set up your database in `src/lib/server/db/index.ts`
+    export const auth = createAuth({
+      adapter: MemoryAdapter(),
+      providers: [GitHub({ clientId: AUTH_GITHUB_ID, clientSecret: AUTH_GITHUB_SECRET })],
+      jwt: { secret: AUTH_SECRET },
+    })
 
-    <br />
+    export type Auth = typeof auth
 
-2. ##### Set up API Route
+    export const gau = SvelteKitAuth(auth)
+    ```
 
-    Create a catch-all route for auth endpoints on the server.
+    For GitHub, set the callback URL to `http://localhost:5173/api/auth/callback/github` during development.
+
+2. ##### Mount the auth routes
 
     ```ts title="src/routes/api/auth/[...gau]/+server.ts"
-    import { SvelteKitAuth } from '@rttnd/gau/sveltekit'
-    import { auth } from '$lib/server/auth'
+    import { gau } from '$lib/server/auth'
 
-    export const { GET, POST, OPTIONS } = SvelteKitAuth(auth)
+    export const { GET, POST, OPTIONS } = gau
     ```
 
-3. ##### Add Server Hook
+3. ##### Add the middleware
 
-    Add the SvelteKitAuth handle to make sessions available in `event.locals`.
+    Export the `handle` hook:
 
     ```ts title="src/hooks.server.ts"
-    import { SvelteKitAuth } from '@rttnd/gau/sveltekit'
-    import { auth } from '$lib/server/auth'
+    import { gau } from '$lib/server/auth'
 
-    export const { handle } = SvelteKitAuth(auth)
+    export const { handle } = gau
     ```
 
-    Now, in server routes, you can access `event.locals.getSession()` which returns `{ user, session, accounts, providers }`.
+    If you already have a `handle`, combine them with SvelteKit's `sequence`.
 
-    For full type-safety, update your `src/app.d.ts`:
+    Add the session functions to `App.Locals`:
 
     ```ts title="src/app.d.ts"
-    import type { GauSession } from '@rttnd/gau'
+    import type { GauSvelteKitLocals } from '@rttnd/gau/sveltekit'
+    import type { Auth } from '$lib/server/auth'
 
     declare global {
       namespace App {
-        interface Locals {
-          getSession: () => Promise<GauSession>
-        }
+        interface Locals extends GauSvelteKitLocals<Auth> {}
       }
     }
 
     export {}
     ```
 
-4. ##### Set up the Client
+4. ##### Read the session on the server
 
-    Wrap your app in an `AuthProvider` and use the `useAuth` hook to access session data.
+    Load the session in your root layout, so every page can use it:
 
-    <Tabs>
-      <TabItem label="SSR">
-        Pass the session from a server load function to avoid a flash of logged-out state.
+    ```ts title="src/routes/+layout.server.ts"
+    import type { LayoutServerLoad } from './$types'
 
-        ```ts title="src/routes/+layout.server.ts"
-        export async function load({ locals }) {
-          return { session: await locals.getSession() }
-        }
-        ```
+    export const load: LayoutServerLoad = async ({ locals }) => {
+      return { session: await locals.getSession() }
+    }
+    ```
 
-        ```svelte title="src/routes/+layout.svelte"
-        <script lang="ts">
-          import AuthProvider from '@rttnd/gau/client/svelte/AuthProvider.svelte'
+    `locals.getSession()` returns the client-safe session. Use `locals.getServerSession()` only in server code that needs account tokens, and don't return it from a `load` function.
 
-          const { data, children } = $props()
-        </script>
+5. ##### Protect a page
 
-        <AuthProvider session={data.session}>
-          {@render children()}
-        </AuthProvider>
-        ```
-      </TabItem>
-      <TabItem label="CSR">
-        For CSR-only apps, the session will be fetched client-side after hydration.
-        Use `isLoading` to handle the loading state.
+    Check the session in the page's server `load` function:
 
-        ```svelte title="src/routes/+layout.svelte"
-        <script lang="ts">
-          import AuthProvider from '@rttnd/gau/client/svelte/AuthProvider.svelte'
+    ```ts title="src/routes/account/+page.server.ts"
+    import type { PageServerLoad } from './$types'
+    import { redirect } from '@sveltejs/kit'
 
-          const { children } = $props()
-        </script>
+    export const load: PageServerLoad = async ({ locals }) => {
+      const session = await locals.getSession()
+      if (!session.user)
+        redirect(303, '/')
 
-        <AuthProvider>
-          {@render children()}
-        </AuthProvider>
-        ```
-      </TabItem>
-    </Tabs>
+      return { session }
+    }
+    ```
 
-    <Aside type="note">
-      If your frontend and backend are on different hosts, set `baseUrl` to the full URL of your backend's auth API. Use envs to set it for development and production.
+    Check the session in every endpoint, form action and remote function that returns private data too. See [Protected routes](/guides/protected-routes/).
 
-      ```svelte
-      <AuthProvider baseUrl={env.PUBLIC_API_URL}>
-      ```
-    </Aside>
+6. ##### Sign in and out
 
-    Next, to get full TypeScript support for your provider IDs, create a typed `useAuth` hook. This is a great practice as you only have to type it once.
+    Wrap your app in `AuthProvider` and pass it the session from the layout:
+
+    ```svelte title="src/routes/+layout.svelte"
+    <script lang="ts">
+      import AuthProvider from '@rttnd/gau/client/svelte/AuthProvider.svelte'
+
+      const { data, children } = $props()
+    </script>
+
+    <AuthProvider session={data.session}>
+      {@render children()}
+    </AuthProvider>
+    ```
+
+    Without a `session` prop, the client fetches the session after it mounts, and `isLoading` is `true` until then. That is the case in a client-only app (`export const ssr = false`).
+
+    Create a typed `useAuth` helper:
 
     ```ts title="src/lib/auth.ts"
     import type { Auth } from '$lib/server/auth'
@@ -124,72 +129,65 @@ This guide shows how to integrate `gau` with SvelteKit, using Drizzle (SQLite or
     export const useAuth = () => useAuthCore<Auth>()
     ```
 
-    <Aside type="note">
-      Exporting and importing the `Auth` type is optional, but it gives better types for the `auth.signIn` method.
-      By default, the `provider` param is `string`, but with the `Auth` type, it will be a union of string literals of the configured providers, like `'github' | 'google'`.
-    </Aside>
+    Only the type is imported from `$lib/server`, so no server code reaches the browser.
 
-    Now you can use your custom `useAuth` hook in any component to access the session and authentication methods.
+    Use it in a component:
 
     ```svelte title="src/routes/+page.svelte"
-    <script>
+    <script lang="ts">
       import { useAuth } from '$lib/auth'
+
       const auth = useAuth()
     </script>
 
-    {#if auth.session?.user}
+    {#if auth.session.user}
       <p>Welcome, {auth.session.user.name}!</p>
-      <button onclick={() => auth.signOut()}>Sign Out</button>
+      <button onclick={() => auth.signOut()}>Sign out</button>
     {:else}
       <button onclick={() => auth.signIn('github')}>Sign in with GitHub</button>
     {/if}
     ```
 
-    For protecting routes on the client side, you can use the `<Protected>` component:
+    See [Framework integrations](/integrations/#useauth) for everything `useAuth()` returns and the `AuthProvider` props.
 
-    ```svelte title="src/routes/dashboard/+page.svelte"
-    <script>
-      import { useAuth } from '$lib/auth'
+    To hide part of a page on the client, use `Protected`. It renders its children for a signed-in user and otherwise navigates to `redirectTo`, which defaults to `/`. An optional `fallback` snippet shows while the session loads. It is not a replacement for the server check in step 5.
+
+    ```svelte
+    <script lang="ts">
       import Protected from '@rttnd/gau/client/svelte/Protected.svelte'
-
-      const auth = useAuth()
     </script>
 
-    <Protected redirectTo='/'>
+    <Protected redirectTo="/">
       <h1>Dashboard</h1>
-      <p>Welcome, {auth.session?.user?.name}!</p>
     </Protected>
     ```
 
-    <Aside type="note">
-      For better security, consider [server-side protection](#server-side-protection) using `+page.server.ts`. See the [Protected Routes](/integrations/#protected-routes) section for more details.
+    <Aside type="note" title="Auth server on another origin">
+      Set `baseUrl` to the full URL of the auth routes, such as `<AuthProvider baseUrl={PUBLIC_API_URL} strategy="token">`, and add your app's origin to [`trustedOrigins`](/guides/configuration/#trustedorigins) on the auth server. If the two origins can share cookies, see [Cookie mode and token mode](/integrations/#cookie-mode-and-token-mode).
     </Aside>
 
-5. ##### File Structure
-
-    <FileTree>
-      - src
-        - lib
-          - server
-            - auth.ts
-          - auth.ts
-        - routes
-          - api
-            - auth
-              - [...gau]
-                - +server.ts
-          - +layout.server.ts
-          - +layout.svelte
-          - +page.svelte
-        - app.d.ts
-        - hooks.server.ts
-      - package.json
-      - svelte.config.js
-    </FileTree>
-
-6. ##### Next Steps
-
-    - Explore other [OAuth Providers](/oauth-providers).
-    - See [Deployment](/guides/deployment) for production tips.
-    - Learn about how `gau` works.
 </Steps>
+
+## File structure
+
+<FileTree>
+  - src
+    - lib
+      - server
+        - auth.ts
+      - auth.ts
+    - routes
+      - api
+        - auth
+          - [...gau]
+            - +server.ts
+      - account
+        - +page.server.ts
+      - +layout.server.ts
+      - +layout.svelte
+      - +page.svelte
+    - app.d.ts
+    - hooks.server.ts
+</FileTree>
+
+See the [SvelteKit example](https://github.com/Rettend/gau/tree/main/packages/example-sveltekit) for a complete app.

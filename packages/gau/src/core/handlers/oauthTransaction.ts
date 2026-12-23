@@ -1,81 +1,71 @@
-import type { Auth } from '../createAuth'
+import type { OAuthProvider } from '../../oauth'
 import type { Cookies } from '../cookies'
-import { generateState } from 'arctic'
-import { CSRF_MAX_AGE, OAUTH_TRANSACTION_COOKIE_NAME } from '../cookies'
+import type { Auth } from '../createAuth'
+import { authInternals } from '../authInternals'
+import { cookieName, cookiePolicy, CSRF_MAX_AGE } from '../cookies'
 import { ErrorCodes, GauError } from '../errors'
 
-export interface OAuthTransaction {
+export type OAuthTransaction = {
   providerId: string
   state: string
-  codeVerifier: string
-  nonce: string
   redirectTo: string
-  callbackUri?: string
-  overrides?: Record<string, unknown>
-  linkingToken?: string
+  callbackUri: string
+  codeVerifier?: string
+  nonce?: string
   clientChallenge?: string
+  linkUserId?: string
+  /** Set when an app started the link with a link code, so the callback can't rely on the browser's session. */
+  linkSessionVersion?: number
 }
 
-export function clearOAuthTransactionCookie(cookies: Cookies, auth: Auth): void {
-  cookies.delete(OAUTH_TRANSACTION_COOKIE_NAME, {
-    path: '/',
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: !auth.development,
-  })
+/** The message fits sign-ins and links, because without the cookie nothing says which one it was. */
+export function invalidAttempt(): GauError {
+  return new GauError(ErrorCodes.CSRF_INVALID, 'This request is no longer valid. Go back and try again.')
+}
+
+function transactionCookie(auth: Auth, state: string): string {
+  return cookieName(auth, `oauth-transaction-${state.slice(0, 16)}`)
 }
 
 export async function storeOAuthTransaction(
   auth: Auth,
   cookies: Cookies,
   transaction: OAuthTransaction,
+  maxAge = CSRF_MAX_AGE,
 ): Promise<void> {
-  const secret = generateState()
-  const store = auth.verification!
-  await store.deleteExpired(Date.now())
-  if (
-    !(await store.set(
-      {
-        id: `oauth:${secret}`,
-        value: JSON.stringify(transaction),
-        expiresAt: Date.now() + CSRF_MAX_AGE * 1000,
-        version: 0,
-      },
-      null,
-    ))
-  )
-    throw new GauError(ErrorCodes.INTERNAL_ERROR)
-  cookies.set(OAUTH_TRANSACTION_COOKIE_NAME, secret, {
-    path: '/',
-    maxAge: CSRF_MAX_AGE,
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: !auth.development,
-  })
+  const signer = authInternals(auth).oauthTransactions
+  if (!signer) throw new GauError(ErrorCodes.INTERNAL_ERROR)
+  const value = await signer.sign({ ...transaction, exp: Math.floor(Date.now() / 1000) + maxAge })
+  if (value.length > 3800) throw new GauError(ErrorCodes.INVALID_REQUEST, 'OAuth transaction is too large.')
+  cookies.set(transactionCookie(auth, transaction.state), value, { ...cookiePolicy(auth, 'flow'), maxAge })
 }
 
-/** Consume before checking callback fields, including errors. CAS rejects concurrent redemptions. */
+/** Takes the attempt out of the browser, so it finishes once. Providers refuse a second use of the code or assertion. */
 export async function consumeOAuthTransaction(
   auth: Auth,
   cookies: Cookies,
-  providerId: string,
-  state: string | null,
+  provider: OAuthProvider,
+  state: string | undefined,
 ): Promise<OAuthTransaction> {
-  const secret = cookies.get(OAUTH_TRANSACTION_COOKIE_NAME)
-  if (!secret) throw new GauError(ErrorCodes.CSRF_INVALID)
-  const store = auth.verification!
-  const record = await store.get(`oauth:${secret}`)
-  if (!record || record.expiresAt <= Date.now()) throw new GauError(ErrorCodes.CSRF_INVALID)
-  const transaction = JSON.parse(record.value) as OAuthTransaction & { used?: boolean }
-  if (transaction.used) throw new GauError(ErrorCodes.CSRF_INVALID)
-  if (!(await store.set({ ...record, value: '{"used":true}', version: record.version + 1 }, record.version)))
-    throw new GauError(ErrorCodes.CSRF_INVALID)
-  if (
-    transaction.providerId !== providerId ||
-    transaction.state !== state ||
-    !transaction.nonce ||
-    !transaction.codeVerifier
-  )
-    throw new GauError(ErrorCodes.CSRF_INVALID)
+  if (!state || !/^[\w-]{43}$/.test(state)) throw invalidAttempt()
+  const name = transactionCookie(auth, state)
+  const value = cookies.get(name)
+  if (!value) throw invalidAttempt()
+  cookies.delete(name, cookiePolicy(auth, 'flow'))
+  const transaction = await authInternals(auth).oauthTransactions?.verify<OAuthTransaction>(value)
+  if (transaction?.state !== state || transaction.providerId !== provider.id) throw invalidAttempt()
   return transaction
+}
+
+/** Clears the browser's unfinished attempts if there are more than `allowed`. */
+export function clearOAuthTransactions(
+  auth: Auth,
+  cookies: Cookies,
+  requestCookies: Map<string, string>,
+  allowed = 0,
+): void {
+  const prefix = cookieName(auth, 'oauth-transaction-')
+  const names = [...requestCookies.keys()].filter((name) => name.startsWith(prefix))
+  if (names.length <= allowed) return
+  for (const name of names) cookies.delete(name, cookiePolicy(auth, 'flow'))
 }

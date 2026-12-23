@@ -1,159 +1,146 @@
 ---
-title: Role-Based Access Control
-description: Add optional roles to your gau setup and guard routes.
+title: Role-based access control
+description: Assign roles to new users and check administrator access.
 ---
 
-import { Tabs, TabItem } from '@astrojs/starlight/components'
+import { Tabs, TabItem } from '@/components'
 
-This guide shows how to add roles to your `gau` setup.
+The roles plugin gives every new user a role and adds an admin check to `auth` and to session users.
 
-- Roles are stored in the `User` table in the database.
-- On first sign-in, you can set a role via `roles.defaultRole` or compute one with `roles.resolveOnCreate`.
-- The session returned by `getSession()` includes `user.role` (if stored) and a derived `user.isAdmin` flag.
-
-## Add `role` to your User table
-
-Add a `role` column. You can constrain values if you want.
-
-<Tabs syncKey="db">
-  <TabItem label="SQLite">
-    ```ts title="schema.ts" ins={5}
-    import { snakeCase, text } from 'drizzle-orm/sqlite-core'
-
-    export const Users = snakeCase.table('users', {
-      // ...
-      role: text().$type<'admin' | 'user'>().default('user'),
-    })
-    ```
-  </TabItem>
-  <TabItem label="PostgreSQL">
-    ```ts title="schema.ts" ins={5}
-    import { snakeCase, text } from 'drizzle-orm/pg-core'
-
-    export const Users = snakeCase.table('users', {
-      // ...
-      role: text().$type<'admin' | 'user'>().default('user'),
-    })
-    ```
-  </TabItem>
-</Tabs>
-
-## Configuration
-
-See [roles](/guides/configuration#roles).
-
-These are all optional, by default `user` is the default role, `adminRoles` is `['admin']`, and `adminUserIds` is `[]`.
-
-```ts title="auth.ts"
-import { createAuth } from '@rttnd/gau/core'
+```ts title="src/lib/server/auth.ts"
+import { createAuth } from '@rttnd/gau'
+import { roles } from '@rttnd/gau/plugins/roles'
 
 export const auth = createAuth({
-  // ...
-  roles: {
-    defaultRole: 'user',
-    resolveOnCreate({ providerId, profile }) {
-      // Example:
-      return profile.email === 'admin@example.com' ? 'admin' : 'user'
-    },
-    adminRoles: ['admin'],
-    adminUserIds: ['1234567890'],
+  // adapter, providers and jwt
+  plugins: [
+    roles({
+      defaultRole: 'user',
+      adminRoles: ['admin'],
+      adminUserIds: [],
+    }),
+  ],
+})
+```
+
+The values shown are the defaults:
+
+- `defaultRole`: the role a new user gets. It must be a non-empty string.
+- `adminRoles`: roles that count as admin.
+- `adminUserIds`: user IDs that always count as admin, whatever their role.
+
+Your adapter must store the `role` column. The Drizzle schema builders include it.
+
+## Choose a role for new users
+
+`resolveOnCreate` picks the role when a user is created. Return a role, or `undefined` to use `defaultRole`. It can be async. If it throws, the sign-in fails.
+
+```ts
+roles({
+  resolveOnCreate({ providerId, email }) {
+    if (email?.endsWith('@example.com'))
+      return 'staff'
+    return providerId === 'github' ? 'member' : undefined
   },
 })
 ```
 
-On first sign-in, `resolveOnCreate` is called. If it returns a role, it's used; otherwise `defaultRole`.
+It receives the same context as the [`onCreateUser`](/guides/hooks/#oncreateuser) hook:
 
-Every validated session sets `user.isAdmin` based on `roles.adminRoles` and `roles.adminUserIds`. The flag defaults to `false` when no rule matches.
+- `request` and `providerId`.
+- `email`: the new user's email. It is set only when the provider verified it, and is `null` otherwise. Base privileges on this field.
+- `profile`: the provider profile. Its `email` may be unverified.
 
-## Use roles on the server
+If your own `onCreateUser` hook also returns a `role`, it overrides the plugin's role, because application hooks run after plugin hooks.
 
-Authorize in your route handlers/middleware using `session.user?.isAdmin`.
+Without the roles plugin, new users have no role unless your `onCreateUser` hook returns one, and there is no `isAdmin`.
+
+## Check admin access
+
+Session users have an `isAdmin` field. A user is an admin when their ID is in `adminUserIds` or their role is in `adminRoles`. Check it on the server before you perform an administrative action:
 
 <Tabs syncKey="framework">
   <TabItem label="SvelteKit">
-    ###### Remote functions
-
-    ```ts title="admin.remote.ts"
-    import { getRequestEvent, query } from '$app/server'
+    ```ts title="src/routes/admin/+page.server.ts"
     import { error } from '@sveltejs/kit'
 
-    export const getSession = query(
-      async () => {
-        const event = getRequestEvent()
-        const session = await event.locals.getSession()
-
-        if (!session.user?.isAdmin)
-          error(403, 'Forbidden')
-
-        return session
-      },
-    )
-    ```
-
-    ###### Load functions
-
-    ```ts title="+page.ts"
-    import type { PageLoad } from './$types'
-    import { error } from '@sveltejs/kit'
-
-    export const load: PageLoad = async (event) => {
-      const session = await event.locals.getSession()
-
+    export async function load({ locals }) {
+      const session = await locals.getSession()
       if (!session.user?.isAdmin)
-        error(403, 'Forbidden')
-
-      return session
+        error(403, 'Only administrators can open this page.')
     }
-    ```
-
-    ###### API routes
-
-    ```ts title="routes/api/+server.ts"
-    import type { RequestHandler } from './$types'
-    import { error } from '@sveltejs/kit'
-
-    export const GET: RequestHandler = async (event) => {
-      const session = await event.locals.getSession()
-
-      if (!session.user?.isAdmin)
-        error(403, 'Forbidden')
-
-      return session
-    }
-
     ```
   </TabItem>
-  <TabItem label="SolidStart">
-    ###### Server functions
+  <TabItem label="Solid">
+    Check it in every server function that needs an administrator:
 
-    ```ts title="lib/server/session.ts"
+    ```ts title="src/server/users.ts"
     import { query } from '@solidjs/router'
-    import { getRequestEvent } from 'solid-js/web'
+    import { getRequestEvent } from '@solidjs/web'
 
-    export const getSession = query(async () => {
-      const event = getRequestEvent()
-      const session = await event.locals.getSession()
-
+    export const getUsers = query(async () => {
+      'use server'
+      const session = await getRequestEvent()!.locals.getSession()
       if (!session.user?.isAdmin)
-        throw new Error('Forbidden')
+        throw new Error('Only administrators can see users.')
+      return loadUsers() // your data access
+    }, 'users')
+    ```
+  </TabItem>
+  <TabItem label="Marko">
+    ```ts title="src/routes/admin/+handler.ts"
+    import { gau } from '../../server/auth'
 
-      return session
+    export const GET = Run.GET(async (ctx, next) => {
+      const session = await gau.getSession(ctx.request)
+      if (!session.user?.isAdmin)
+        return new Response('Only administrators can open this page.', { status: 403 })
+
+      return next({ session })
+    })
+    ```
+  </TabItem>
+  <TabItem label="Astro">
+    ```astro title="src/pages/admin.astro"
+    ---
+    export const prerender = false
+
+    const { user } = await Astro.locals.getSession()
+    if (!user?.isAdmin)
+      return new Response('Only administrators can open this page.', { status: 403 })
+    ---
+
+    <h1>Admin</h1>
+    ```
+  </TabItem>
+  <TabItem label="Bun.serve">
+    ```ts title="src/index.ts"
+    const admin = page(async (request) => {
+      const { user } = await gau.getSession(request)
+      if (!user?.isAdmin)
+        return new Response('Only administrators can open this page.', { status: 403 })
+
+      return new Response('Admin')
     })
     ```
 
-    ###### API routes
+    `page` is the wrapper from the [Bun.serve](/integrations/bun-serve/#add-the-middleware) setup.
+  </TabItem>
+  <TabItem label="Elysia">
+    ```ts title="src/index.ts"
+    const admin = page(async (request) => {
+      const { user } = await gau.getSession(request)
+      if (!user?.isAdmin)
+        return new Response('Only administrators can open this page.', { status: 403 })
 
-    ```ts title="routes/api/session.ts"
-    import type { APIHandler } from '@solidjs/start/server'
-
-    export const GET: APIHandler = async (event) => {
-      const session = await event.locals.getSession()
-
-      if (!session.user?.isAdmin)
-        return new Response('Forbidden', { status: 403 })
-
-      return session
-    }
+      return new Response('Admin')
+    })
     ```
+
+    `page` is the wrapper from the [Elysia](/integrations/elysia/#add-the-middleware) setup.
   </TabItem>
 </Tabs>
+
+You can also call `auth.isAdmin(user)` with any object that has `id` and `role`. The resolved settings are available as `auth.roles`.
+
+Checks in the browser can decide what to show, but they don't replace authorization on the server.

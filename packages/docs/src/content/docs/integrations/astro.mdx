@@ -3,52 +3,55 @@ title: Astro
 description: How to integrate gau with Astro 7.
 ---
 
-import { Steps } from '@astrojs/starlight/components'
-import FileTree from 'starlight-plugin-icons/components/FileTree.astro'
-import Aside from 'starlight-plugin-icons/components/Aside.astro'
+import { Steps, FileTree, Aside } from '@/components'
 
-This guide shows how to integrate `gau` with Astro 7, using GitHub as an example.
+This guide adds gau to an Astro 7 app, using GitHub as the example provider. It assumes you have a `createAuth` setup from [Getting started](/guides/getting-started/). For a persistent database, see [Drizzle](/adapters/drizzle/). Options and client APIs shared by all integrations are described in [Framework integrations](/integrations/).
+
+Auth routes run on every request, so your app needs an [Astro server adapter](https://docs.astro.build/en/guides/on-demand-rendering/). For example, with the Node adapter:
+
+```js title="astro.config.mjs"
+import node from '@astrojs/node'
+import { defineConfig } from 'astro/config'
+
+export default defineConfig({
+  output: 'server',
+  adapter: node({ mode: 'standalone' }),
+  session: false,
+})
+```
+
+gau doesn't use Astro's session storage. Leave out `session: false` if your app uses `Astro.session` for something else.
 
 <br />
 
 <Steps>
-1. ##### Follow the Basic Setup
+1. ##### Create the auth file
 
-    Complete the [Getting Started](/guides/getting-started) guide.
-
-    Create your auth instance in `src/server/auth.ts`. For a persistent database, follow the [Drizzle](/adapters/drizzle) guide.
-
-    For GitHub, set the callback URL to `http://localhost:4321/api/auth/callback/github` during development.
-
-2. ##### Configure Astro
-
-    Install an [Astro server adapter](https://docs.astro.build/en/guides/on-demand-rendering/) so auth routes can run on each request. For example, with the Node adapter:
-
-    ```js title="astro.config.mjs"
-    import { defineConfig } from 'astro/config'
-    import node from '@astrojs/node'
-
-    export default defineConfig({
-      output: 'server',
-      adapter: node({ mode: 'standalone' }),
-      session: false,
-    })
-    ```
-
-    Gau does not require Astro's session storage. Omit `session: false` if your app otherwise uses `Astro.session`.
-
-3. ##### Set up the API Route
-
-    Export the Astro helpers alongside your auth instance:
+    Put your `createAuth` call in `src/server/auth.ts` and wrap it with `AstroAuth`:
 
     ```ts title="src/server/auth.ts"
+    import { createAuth } from '@rttnd/gau'
+    import { MemoryAdapter } from '@rttnd/gau/adapters/memory'
     import { AstroAuth } from '@rttnd/gau/astro'
+    import { GitHub } from '@rttnd/gau/oauth'
 
-    // After creating your auth instance:
+    export const auth = createAuth({
+      adapter: MemoryAdapter(),
+      providers: [
+        GitHub({
+          clientId: import.meta.env.AUTH_GITHUB_ID,
+          clientSecret: import.meta.env.AUTH_GITHUB_SECRET,
+        }),
+      ],
+      jwt: { secret: import.meta.env.AUTH_SECRET },
+    })
+
     export const gau = AstroAuth(auth)
     ```
 
-    Create a catch-all route for the auth endpoints.
+    For GitHub, set the callback URL to `http://localhost:4321/api/auth/callback/github` during development.
+
+2. ##### Mount the auth routes
 
     ```ts title="src/pages/api/auth/[...gau].ts"
     import { gau } from '../../../server/auth'
@@ -57,9 +60,7 @@ This guide shows how to integrate `gau` with Astro 7, using GitHub as an example
     export const { GET, POST, OPTIONS } = gau
     ```
 
-4. ##### Add Middleware
-
-    Add the Gau middleware to make sessions available in `Astro.locals` and refresh the session cookie when needed.
+3. ##### Add the middleware
 
     ```ts title="src/middleware.ts"
     import { gau } from './server/auth'
@@ -67,9 +68,9 @@ This guide shows how to integrate `gau` with Astro 7, using GitHub as an example
     export const onRequest = gau.onRequest
     ```
 
-    Server code can now call `Astro.locals.getSession()`. Use `getServerSession()` only when you need account tokens on the server.
+    If you have other middleware, combine them with Astro's `sequence`.
 
-    Add the locals to `src/env.d.ts` for full type safety:
+    Add the session functions to `App.Locals`:
 
     ```ts title="src/env.d.ts"
     import type { GauAstroLocals } from '@rttnd/gau/astro'
@@ -82,9 +83,9 @@ This guide shows how to integrate `gau` with Astro 7, using GitHub as an example
     }
     ```
 
-5. ##### Load the Session
+4. ##### Read the session on the server
 
-    Read the session in your page. Use a link to sign in and a form to sign out:
+    Read the session in the page frontmatter. A link starts sign-in and a form signs out:
 
     ```astro title="src/pages/index.astro"
     ---
@@ -105,13 +106,13 @@ This guide shows how to integrate `gau` with Astro 7, using GitHub as an example
     )}
     ```
 
-    <Aside type="note">
-      `data-astro-reload` keeps auth links and forms as full-page navigations when using Astro's `ClientRouter`. The sign-out redirect must stay on the same origin.
-    </Aside>
+    `Astro.locals.getSession()` returns the client-safe session. Use `Astro.locals.getServerSession()` only in server code that needs account tokens, and never pass it to a component that runs in the browser.
 
-6. ##### Protect a Page
+    `data-astro-reload` makes auth links and forms full-page navigations when you use Astro's `ClientRouter`.
 
-    Check the session before rendering the page or loading private data.
+5. ##### Protect a page
+
+    Check the session before rendering the page or loading private data:
 
     ```astro title="src/pages/account.astro"
     ---
@@ -125,43 +126,89 @@ This guide shows how to integrate `gau` with Astro 7, using GitHub as an example
     <h1>Welcome, {user.name}!</h1>
     ```
 
-    Check the session in each endpoint or action that accesses private data too. Keep personalized pages out of shared route caches.
+    Check the session in every endpoint and action that returns private data too, and keep personalized pages out of shared caches. See [Protected routes](/guides/protected-routes/).
 
-7. ##### File Structure
+    A prerendered page can't read a visitor's session, because it is built ahead of time. Use an on-demand page for private content, or a [server island](https://docs.astro.build/en/guides/server-islands/) for a personalized part of a public page. The island reads the session in its own request.
 
-    <FileTree>
-      - src
-        - server
-          - auth.ts
-        - pages
-          - api
-            - auth
-              - [...gau].ts
-          - account.astro
-          - index.astro
-        - env.d.ts
-        - middleware.ts
-      - package.json
-      - astro.config.mjs
-    </FileTree>
+6. ##### Sign in and out
 
-8. ##### Next Steps
+    Links and forms, as in step 4, need no client code. When a component needs reactive session state, add a client inside a hydrated island: the [vanilla client](/integrations/vanilla/) in a browser script, or the Svelte or Solid `AuthProvider` in a framework island.
 
-    - See the [Astro example](https://github.com/Rettend/gau/tree/main/packages/example-astro) for a complete app.
-    - Explore other [OAuth Providers](/providers).
-    - Learn about [Protected Routes](/guides/protected-routes).
+    Pass the session from `Astro.locals.getSession()` to the island so it starts signed in:
+
+    ```astro title="src/pages/index.astro"
+    ---
+    import AuthIsland from '../components/AuthIsland.svelte'
+
+    const session = await Astro.locals.getSession()
+    ---
+
+    <AuthIsland session={session} client:load />
+    ```
+
+    Islands don't share component context. To share session updates between islands, create one vanilla client in browser code and pass it to each `AuthProvider` through the `client` prop:
+
+    ```ts title="src/client/auth.ts"
+    import type { ClientSessionOf } from '@rttnd/gau'
+    import type { auth } from '../server/auth'
+    import { createAuthClient } from '@rttnd/gau/client/vanilla'
+
+    type Session = ClientSessionOf<typeof auth>
+
+    let client: ReturnType<typeof createAuthClient<typeof auth>> | undefined
+
+    export function getBrowserClient(session: Session) {
+      if (import.meta.env.SSR)
+        return undefined
+      return (client ??= createAuthClient<typeof auth>({ baseUrl: '/api/auth', session }))
+    }
+    ```
+
+    ```svelte title="src/components/AuthIsland.svelte"
+    <script lang="ts">
+      import type { ClientSessionOf } from '@rttnd/gau'
+      import type { auth } from '../server/auth'
+      import AuthProvider from '@rttnd/gau/client/svelte/AuthProvider.svelte'
+      import { getBrowserClient } from '../client/auth'
+      import SessionStatus from './SessionStatus.svelte'
+
+      const { session }: { session: ClientSessionOf<typeof auth> } = $props()
+      // svelte-ignore state_referenced_locally
+      const client = getBrowserClient(session)
+    </script>
+
+    <AuthProvider {session} {client}>
+      <SessionStatus />
+    </AuthProvider>
+    ```
+
+    Never create a shared client at server module scope, where it would mix sessions from different requests.
+
+    For an island that stays mounted across navigations, pass it fresh session props after each navigation. Signing out from JavaScript only updates subscribed components, so navigate afterward to update server-rendered content.
+
+    See [Framework integrations](/integrations/#client) for the client API.
+
 </Steps>
 
-## Set up the Client
+## File structure
 
-A browser client is optional. Use the [vanilla client](/integrations/vanilla) in browser scripts, or a Gau [Solid](/integrations/solidstart) or [Svelte](/integrations/sveltekit) provider inside a hydrated island.
+<FileTree>
+  - src
+    - client
+      - auth.ts
+    - components
+      - AuthIsland.svelte
+    - server
+      - auth.ts
+    - pages
+      - api
+        - auth
+          - [...gau].ts
+      - account.astro
+      - index.astro
+    - env.d.ts
+    - middleware.ts
+  - astro.config.mjs
+</FileTree>
 
-Pass the session from `Astro.locals.getSession()` to the island to show the signed-in state immediately.
-
-Separate islands do not share component context. To share updates, create one vanilla client in browser code and pass it through the providers' `client` prop. Never share a mutable session client between server requests.
-
-For a retained island, pass fresh server session props after navigation. A client-side sign-out only updates subscribed components; navigate afterward to update other server-rendered content.
-
-## Static Pages
-
-A prerendered page cannot read a visitor's session at build time. Use an on-demand page for private content, or a [server island](https://docs.astro.build/en/guides/server-islands/) for a personalized section of a public page. Read the session inside the island's own request.
+See the [Astro example](https://github.com/Rettend/gau/tree/main/packages/example-astro) for a complete app.

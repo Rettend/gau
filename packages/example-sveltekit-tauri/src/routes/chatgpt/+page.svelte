@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { createChatGPT, isTauri } from '@rttnd/gau/runtimes/tauri'
+  import { createChatGPT } from '@rttnd/gau-chatgpt'
+  import { isTauri } from '@rttnd/gau/runtimes/tauri'
   import { onDestroy, onMount } from 'svelte'
 
   type Client = ReturnType<typeof createChatGPT>

@@ -1,3 +1,6 @@
-import { gau } from '../server/auth'
+import { auth, gau } from '../server/auth'
 
-export const GET = Run.GET((ctx, next) => next({ session: gau.getSession(ctx.request) }))
+export const GET = Run.GET(async ({ request }, next) => next({
+  session: await gau.getSession(request),
+  lastUsedProvider: auth.getLastUsedProvider(request),
+}))

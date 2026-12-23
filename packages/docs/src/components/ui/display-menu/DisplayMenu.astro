@@ -1,0 +1,47 @@
+---
+/**
+ * DisplayMenu — theme and animation settings in a native popover. The inline
+ * script in BaseLayout checks the settings in effect, saves changes and
+ * applies them to `<html>`.
+ */
+import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
+
+const settings = [
+  { name: "theme", label: "Theme", options: ["Light", "Dark", "System"] },
+  { name: "motion", label: "Animations", options: ["On", "Off"] },
+];
+---
+
+<button
+  type="button"
+  popovertarget="nb-display"
+  aria-expanded="false"
+  aria-label="Display"
+  class="flex items-center justify-center w-8 h-8 rounded-md text-muted-foreground hover:text-foreground hover:bg-accent transition-colors"
+>
+  <Icon name="ph:moon" class="w-[1.125rem] h-[1.125rem] in-data-[mode=dark]:hidden" />
+  <Icon name="ph:sun" class="w-[1.125rem] h-[1.125rem] hidden in-data-[mode=dark]:block" />
+</button>
+
+<div
+  id="nb-display"
+  popover
+  data-nb-display
+  role="group"
+  aria-label="Display"
+  class="fixed inset-auto top-13 right-4 lg:right-6 m-0 w-56 rounded-lg border border-border bg-card p-3 text-foreground shadow-lg"
+>
+  {settings.map((setting) => (
+    <fieldset class="not-first-of-type:mt-3">
+      <legend class="mb-1.5 text-xs font-medium text-muted-foreground">{setting.label}</legend>
+      <div class="flex gap-1 rounded-lg bg-muted p-1">
+        {setting.options.map((option) => (
+          <label class="flex-1 cursor-pointer rounded-md px-2 py-1 text-center text-xs font-medium text-muted-foreground transition-colors hover:text-foreground has-checked:bg-selected has-checked:text-foreground has-focus-visible:outline-2 has-focus-visible:outline-ring">
+            <input type="radio" name={setting.name} value={option.toLowerCase()} autocomplete="off" class="sr-only" />
+            {option}
+          </label>
+        ))}
+      </div>
+    </fieldset>
+  ))}
+</div>

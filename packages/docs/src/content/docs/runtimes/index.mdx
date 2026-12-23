@@ -1,12 +1,18 @@
 ---
 title: Runtimes
-description: How to integrate gau with different runtimes.
+description: Use gau in Tauri apps and native Rust apps.
 ---
 
-import IconLink from 'starlight-plugin-icons/components/IconLink.astro'
+import { IconLink, IconLinkGroup } from '@/components'
 
-`gau` has support for these runtimes:
+These guides cover apps that don't run in a browser tab. Both sign in through the system browser against a hosted gau server.
 
-<div class="row">
-  <IconLink href="/runtimes/tauri/" icon="i-material-icon-theme:tauri" title="Tauri" flat />
-</div> 
+<IconLinkGroup>
+  <IconLink href="/runtimes/tauri/" icon="material-icon-theme:tauri" title="Tauri" />
+  <IconLink href="/runtimes/rust/" icon="simple-icons:rust" title="Rust" />
+</IconLinkGroup>
+
+- [Tauri](/runtimes/tauri/): desktop and mobile apps with a web frontend, using gau's Svelte, Solid, Marko or vanilla client.
+- [Rust](/runtimes/rust/): native Rust apps, using the `gau-client` crate.
+
+To use a ChatGPT plan in a Tauri desktop app without a gau server, see [ChatGPT](/providers/chatgpt/#tauri-desktop-apps).

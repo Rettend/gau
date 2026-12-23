@@ -1,103 +1,69 @@
 import type { AnyRelations } from 'drizzle-orm'
 import type { PgAsyncDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core'
-import type { Adapter } from '../../core'
-import type { PostgresAccountsTable, PostgresUsersTable, PostgresVerificationTable } from './schema'
-import { and, eq, lte } from 'drizzle-orm'
-import { accountFromRow, userInsert, userUpdate } from './shared'
+import type { PostgresTables } from './schema'
+import type { Database, Dialect } from './shared'
+import { entityKind, eq, sql } from 'drizzle-orm'
+import { hasCause } from './shared'
 
 export type PostgresDatabase = PgAsyncDatabase<PgQueryResultHKT, AnyRelations>
 
-export function PostgresDrizzleAdapter(db: PostgresDatabase, users: PostgresUsersTable, accounts: PostgresAccountsTable, verification?: PostgresVerificationTable): Adapter {
+interface BatchSession {
+  batch: (queries: unknown[]) => Promise<any[]>
+}
+
+// Importing Drizzle's `NeonHttpSession` would load the Neon driver in every app.
+const isNeonHttp = (session: object): session is BatchSession =>
+  Reflect.get(session.constructor, entityKind) === 'NeonHttpSession'
+
+// Bun's client keeps the SQLSTATE in `errno`; the others use `code`.
+const hasState = (error: { code?: unknown; errno?: unknown }, state: string) =>
+  error.code === state || error.errno === state
+
+export function postgresDialect(db: PostgresDatabase, { users }: PostgresTables): Dialect {
   return {
-    verification: verification && {
-      async get(id) {
-        const [record] = await db.select().from(verification).where(eq(verification.id, id)).limit(1)
-        return record ?? null
-      },
-      async set(record, expectedVersion) {
-        const result = expectedVersion === null
-          ? await db.insert(verification).values(record).onConflictDoNothing().returning()
-          : await db.update(verification).set(record).where(and(eq(verification.id, record.id), eq(verification.version, expectedVersion))).returning()
-        return result.length > 0
-      },
-      async deleteExpired(now) {
-        await db.delete(verification).where(lte(verification.expiresAt, now))
-      },
+    db: db as unknown as Database,
+    async atomic({ userId, claimEmail }, steps) {
+      // The locks come first in statements of their own, so the writes after them read what earlier transactions committed.
+      const locks = [
+        // One user's email and another user's `email` account are in different tables, so no unique index covers both.
+        ...(claimEmail
+          ? [
+              (client: PostgresDatabase) =>
+                client.execute(sql`select pg_advisory_xact_lock(hashtextextended(${claimEmail}, 0))`),
+            ]
+          : []),
+        ...(userId
+          ? [
+              (client: PostgresDatabase) =>
+                client.select({ id: users.id }).from(users).where(eq(users.id, userId)).for('update'),
+            ]
+          : []),
+      ]
+      const queries = [...locks, ...(steps as unknown as ((client: PostgresDatabase) => any)[])]
+      const { session } = db._
+      if (isNeonHttp(session)) {
+        const results = await session.batch([
+          db.execute(sql`set transaction isolation level read committed`),
+          ...queries.map((query) => query(db)),
+        ])
+        return results.slice(1 + locks.length)
+      }
+      return db.transaction(
+        async (tx) => {
+          const results = []
+          for (const query of queries) results.push(await query(tx))
+          return results.slice(locks.length)
+        },
+        { isolationLevel: 'read committed' },
+      )
     },
-    async getUser(id) {
-      const [user] = await db.select().from(users).where(eq(users.id, id)).limit(1)
-      return user ?? null
-    },
-
-    async getUserByEmail(email) {
-      const [user] = await db.select().from(users).where(eq(users.email, email)).limit(1)
-      return user ?? null
-    },
-
-    async getUserByAccount(provider, providerAccountId) {
-      const [row] = await db.select({ user: users }).from(users)
-        .innerJoin(accounts, eq(users.id, accounts.userId))
-        .where(and(eq(accounts.provider, provider), eq(accounts.providerAccountId, providerAccountId)))
-        .limit(1)
-      return row?.user ?? null
-    },
-
-    async getAccounts(userId) {
-      const rows = await db.select().from(accounts).where(eq(accounts.userId, userId))
-      return rows.map(accountFromRow)
-    },
-
-    async getUserAndAccounts(userId) {
-      const rows = await db.select({ user: users, account: accounts }).from(users)
-        .leftJoin(accounts, eq(users.id, accounts.userId))
-        .where(eq(users.id, userId))
-      const first = rows[0]
-      return first
-        ? { user: first.user, accounts: rows.flatMap(row => row.account ? [accountFromRow(row.account)] : []) }
-        : null
-    },
-
-    async createUser(data) {
-      const [user] = await db.insert(users).values(userInsert(data, !!users.role)).returning()
-      if (!user)
-        throw new Error('Failed to create user.')
-      return user
-    },
-
-    async updateUser(data) {
-      const [user] = await db.update(users).set(userUpdate(data, !!users.role))
-        .where(eq(users.id, data.id)).returning()
-      if (!user)
-        throw new Error('User not found')
-      return user
-    },
-
-    async deleteUser(id) {
-      await db.delete(users).where(eq(users.id, id))
-    },
-
-    async linkAccount(data) {
-      await db.insert(accounts).values({ type: 'oauth', ...data })
-    },
-
-    async unlinkAccount(provider, providerAccountId) {
-      await db.delete(accounts)
-        .where(and(eq(accounts.provider, provider), eq(accounts.providerAccountId, providerAccountId)))
-    },
-
-    async updateAccount(data) {
-      await db.update(accounts).set({
-        accessToken: data.accessToken,
-        refreshToken: data.refreshToken,
-        expiresAt: data.expiresAt,
-        idToken: data.idToken,
-        tokenType: data.tokenType,
-        scope: data.scope,
-      }).where(and(
-        eq(accounts.userId, data.userId),
-        eq(accounts.provider, data.provider),
-        eq(accounts.providerAccountId, data.providerAccountId),
-      ))
-    },
+    isUniqueViolation: (error) => hasCause(error, (cause) => hasState(cause, '23505')),
+    isNullViolation: (error, _table, column) =>
+      hasCause(
+        error,
+        (cause) =>
+          hasState(cause, '23502') &&
+          (('column' in cause && cause.column === column) || ('column_name' in cause && cause.column_name === column)),
+      ),
   }
 }

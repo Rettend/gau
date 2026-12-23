@@ -52,25 +52,29 @@
       "types": "./dist/src/adapters/drizzle/index.d.ts",
       "import": "./dist/src/adapters/drizzle/index.js"
     },
+    "./adapters/drizzle/pg": {
+      "types": "./dist/src/adapters/drizzle/pg/index.d.ts",
+      "import": "./dist/src/adapters/drizzle/pg/index.js"
+    },
+    "./adapters/drizzle/sqlite": {
+      "types": "./dist/src/adapters/drizzle/sqlite/index.d.ts",
+      "import": "./dist/src/adapters/drizzle/sqlite/index.js"
+    },
     "./adapters/memory": {
       "types": "./dist/src/adapters/memory/index.d.ts",
       "import": "./dist/src/adapters/memory/index.js"
-    },
-    "./cli": {
-      "types": "./dist/src/cli/index.d.ts",
-      "import": "./dist/src/cli/index.js"
     },
     "./client/vanilla": {
       "types": "./dist/src/client/vanilla/index.d.ts",
       "import": "./dist/src/client/vanilla/index.js"
     },
     "./client/solid": {
-      "solid": "./dist/src/client/solid/index.jsx",
-      "types": "./dist/src/client/solid/index.d.ts"
+      "types": "./dist/src/client/solid/index.d.ts",
+      "solid": "./dist/src/client/solid/index.jsx"
     },
-    "./client/solid2": {
-      "solid": "./dist/src/client/solid2/index.jsx",
-      "types": "./dist/src/client/solid2/index.d.ts"
+    "./client/solid/Protected": {
+      "types": "./dist/src/client/solid/Protected/index.d.ts",
+      "solid": "./dist/src/client/solid/Protected/index.jsx"
     },
     "./client/svelte": {
       "types": "./dist/src/client/svelte/index.svelte.d.ts",
@@ -86,17 +90,29 @@
       "svelte": "./dist/src/client/svelte/AuthProvider/index.svelte",
       "default": "./dist/src/client/svelte/AuthProvider/index.svelte"
     },
-    "./core": {
-      "types": "./dist/src/core/index.d.ts",
-      "import": "./dist/src/core/index.js"
-    },
-    "./jwt": {
-      "types": "./dist/src/jwt/index.d.ts",
-      "import": "./dist/src/jwt/index.js"
-    },
     "./oauth": {
       "types": "./dist/src/oauth/index.d.ts",
       "import": "./dist/src/oauth/index.js"
+    },
+    "./plugins/roles": {
+      "types": "./dist/src/plugins/roles/index.d.ts",
+      "import": "./dist/src/plugins/roles/index.js"
+    },
+    "./plugins/impersonation": {
+      "types": "./dist/src/plugins/impersonation/index.d.ts",
+      "import": "./dist/src/plugins/impersonation/index.js"
+    },
+    "./plugins/impersonation/client": {
+      "types": "./dist/src/plugins/impersonation/client/index.d.ts",
+      "import": "./dist/src/plugins/impersonation/client/index.js"
+    },
+    "./plugins/lastUsedProvider": {
+      "types": "./dist/src/plugins/lastUsedProvider/index.d.ts",
+      "import": "./dist/src/plugins/lastUsedProvider/index.js"
+    },
+    "./plugins/lastUsedProvider/client": {
+      "types": "./dist/src/plugins/lastUsedProvider/client/index.d.ts",
+      "import": "./dist/src/plugins/lastUsedProvider/client/index.js"
     },
     "./email": {
       "types": "./dist/src/email/index.d.ts",
@@ -118,13 +134,9 @@
       "types": "./dist/src/runtimes/tauri/index.d.ts",
       "import": "./dist/src/runtimes/tauri/index.js"
     },
-    "./solidstart": {
-      "types": "./dist/src/solidstart/index.d.ts",
-      "import": "./dist/src/solidstart/index.js"
-    },
-    "./solid2": {
-      "types": "./dist/src/solid2/index.d.ts",
-      "import": "./dist/src/solid2/index.js"
+    "./solid": {
+      "types": "./dist/src/solid/index.d.ts",
+      "import": "./dist/src/solid/index.js"
     },
     "./sveltekit": {
       "types": "./dist/src/sveltekit/index.d.ts",
@@ -147,7 +159,7 @@
     "dev": "vp pack --watch",
     "build": "vp run bundle",
     "lint": "vp lint",
-    "check": "tsgo --noEmit -p tsconfig.json && tsgo --noEmit -p src/client/solid/tsconfig.json && tsgo --noEmit -p src/client/solid2/tsconfig.json && tsgo --noEmit -p src/client/svelte/tsconfig.json && tsgo --noEmit -p src/client/marko/tsconfig.json",
+    "check": "tsgo --noEmit -p tsconfig.json && tsgo --noEmit -p src/client/solid/tsconfig.json && tsgo --noEmit -p src/client/svelte/tsconfig.json && tsgo --noEmit -p src/client/marko/tsconfig.json",
     "check:test": "tsgo --noEmit -p tsconfig.test.json",
     "update": "taze latest -wr",
     "test": "bun run --cwd ../.. test",
@@ -159,15 +171,12 @@
     "astro": "^7.0.0",
     "marko": "^6.0.0",
     "nodemailer": "^7.0.0 || ^8.0.0",
-    "@solidjs/router": "^0.15.3 || ^0.16.0 || >=0.17.0-next.0 <1.0.0 || >=1.0.0 <2.0.0 || >=2.0.0-next.0 <3.0.0",
-    "@solidjs/web": "^2.0.0-rc.11",
+    "@solidjs/router": "^2.0.1",
+    "@solidjs/web": "^2.0.3",
     "@sveltejs/kit": "^2.25.1",
-    "@tauri-apps/api": "^2.6.0",
-    "@tauri-apps/plugin-opener": "^2.3.0",
     "drizzle-orm": "^1.0.0-rc.4",
-    "solid-js": "^1.9.7 || ^2.0.0-rc.11",
-    "svelte": "^5.41.1",
-    "typescript": "^5.8.3 || ^6.0.0 || ^7.0.0"
+    "solid-js": "^2.0.3",
+    "svelte": "^5.41.1"
   },
   "peerDependenciesMeta": {
     "astro": {
@@ -188,12 +197,6 @@
     "@sveltejs/kit": {
       "optional": true
     },
-    "@tauri-apps/api": {
-      "optional": true
-    },
-    "@tauri-apps/plugin-opener": {
-      "optional": true
-    },
     "drizzle-orm": {
       "optional": true
     },
@@ -202,43 +205,38 @@
     },
     "svelte": {
       "optional": true
-    },
-    "typescript": {
-      "optional": true
     }
   },
   "dependencies": {
-    "@oslojs/jwt": "^0.3.0",
-    "arctic": "^3.7.0",
     "cookie": "^2.0.1",
     "esm-env": "^1.2.2",
     "jose": "^6.2.12"
   },
   "devDependencies": {
-    "@marko/type-check": "^3.2.1",
-    "marko": "^6.3.56",
-    "astro": "^7.3.5",
-    "@types/nodemailer": "^7.0.0",
-    "nodemailer": "^8.0.0",
     "@electric-sql/pglite": "^0.5.8",
     "@libsql/client": "^0.18.0",
-    "@solidjs/router": "^1.0.0",
-    "@solidjs/router-2": "npm:@solidjs/router@2.0.0-next.31",
-    "@solidjs/web": "2.0.0-rc.11",
+    "@marko/type-check": "^3.2.1",
+    "@neondatabase/serverless": "^1.2.2",
+    "@solidjs/router": "2.0.1",
+    "@solidjs/web": "2.0.3",
     "@sveltejs/kit": "^2.70.3",
     "@tauri-apps/api": "^2.12.0",
+    "@tauri-apps/plugin-deep-link": "^2.5.0",
     "@tauri-apps/plugin-opener": "^2.6.0",
     "@types/better-sqlite3": "^9.6.0",
     "@types/bun": "^1.4.2",
     "@types/node": "^24.19.0",
+    "@types/nodemailer": "^7.0.0",
     "@vitest/coverage-v8": "catalog:",
     "@vitest/ui": "catalog:",
+    "astro": "^7.3.5",
     "better-sqlite3": "^13.0.3",
-    "drizzle-kit": "1.0.0-rc.4",
-    "drizzle-orm": "1.0.0-rc.4",
+    "drizzle-kit": "1.0.0-rc.6",
+    "drizzle-orm": "1.0.0-rc.6",
+    "marko": "^6.3.56",
     "miniflare": "4.20260730.0",
-    "solid-js": "^1.9.15",
-    "solid-js-2": "npm:solid-js@2.0.0-rc.11",
+    "nodemailer": "^8.0.0",
+    "solid-js": "2.0.3",
     "svelte2tsx": "^0.7.61",
     "typescript": "^6.0.3",
     "vite": "catalog:",

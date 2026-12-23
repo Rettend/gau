@@ -1,5 +1,6 @@
-import type { AuthUser, OAuthProvider, OAuthProviderConfig } from '../index'
-import { createOAuthAuthorizationUrl, createOAuthClientResolver } from '../utils'
+import type { AuthUser, Built, InferredConfig, OAuth2Provider, OAuthProviderConfig } from '../index'
+import { codeFlowProvider } from '../codeFlow'
+import { fetchProfileJson, requireSubject } from '../utils'
 
 const FB_GRAPH_ME_URL = 'https://graph.facebook.com/me'
 const FB_AUTH_URL = 'https://www.facebook.com/dialog/oauth'
@@ -13,7 +14,7 @@ interface FacebookUserResponse {
   [key: string]: unknown
 }
 
-async function getUser(accessToken: string): Promise<AuthUser> {
+async function getUser({ accessToken }: { accessToken: string }): Promise<AuthUser> {
   const searchParams = new URLSearchParams()
   searchParams.set('fields', ['id', 'name', 'picture', 'email'].join(','))
 
@@ -22,7 +23,8 @@ async function getUser(accessToken: string): Promise<AuthUser> {
       Authorization: `Bearer ${accessToken}`,
     },
   })
-  const data: FacebookUserResponse = await response.json()
+  const data = await fetchProfileJson(response) as FacebookUserResponse
+  const id = requireSubject(data.id)
 
   let avatar: string | null = null
   if (typeof data.picture === 'string')
@@ -31,41 +33,24 @@ async function getUser(accessToken: string): Promise<AuthUser> {
     avatar = data.picture.data?.url ?? null
 
   return {
-    id: String(data.id),
+    id,
     name: data.name ?? '',
     email: data.email ?? null,
-    emailVerified: data.email ? true : null,
+    emailVerified: data.email ? false : null,
     avatar,
     raw: data,
   }
 }
 
-export function Facebook(config: OAuthProviderConfig): OAuthProvider<'facebook', OAuthProviderConfig> {
-  const getClient = createOAuthClientResolver(config)
-
-  return {
-    id: 'facebook',
-    linkOnly: config.linkOnly,
-    requiresRedirectUri: true,
-
-    async getAuthorizationUrl(state, codeVerifier, options) {
-      const scopes = options?.scopes ?? config.scope ?? ['email', 'public_profile']
-      return createOAuthAuthorizationUrl({
-        client: getClient(options?.redirectUri),
-        authorizationUrl: FB_AUTH_URL,
-        state,
-        codeVerifier,
-        scopes,
-        configParams: config.params,
-        params: options?.params,
-      })
-    },
-
-    async validateCallback(code, codeVerifier, redirectUri) {
-      const client = getClient(redirectUri)
-      const tokens = await client.validateAuthorizationCode(FB_TOKEN_URL, code, codeVerifier)
-      const user = await getUser(tokens.accessToken())
-      return { tokens, user }
-    },
-  }
+export function Facebook<const TId extends string = 'facebook', const TLinkOnly extends boolean = false>(config: OAuthProviderConfig & InferredConfig<TId, TLinkOnly>): Built<OAuth2Provider<TId>, TLinkOnly>
+export function Facebook(config: OAuthProviderConfig): OAuth2Provider {
+  return codeFlowProvider({
+    ...config,
+    id: config.id ?? 'facebook',
+    scopes: config.scopes ?? ['email', 'public_profile'],
+    authorizationEndpoint: FB_AUTH_URL,
+    tokenEndpoint: FB_TOKEN_URL,
+    auth: { tokenEndpointAuthMethod: 'client_secret_post', clientSecret: config.clientSecret },
+    readUser: getUser,
+  })
 }

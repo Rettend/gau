@@ -1,27 +1,17 @@
 import type { APIRoute, MiddlewareHandler } from 'astro'
-import type { CreateAuthOptions, GauSession, GauServerSession, ProviderIds, RefreshSessionOptions } from '../core'
-import type { AuthInstance } from '../core/serverSession'
-import type { AuthProvider } from '../core/providers'
-import { DEV } from 'esm-env'
+import type { Auth } from '../core/createAuth'
+import type { GauWebLocals } from '../core/webAuth'
 import { createWebAuth } from '../core/webAuth'
 
-export interface GauAstroLocals<TAuth = unknown> {
-  getSession: () => Promise<GauSession<ProviderIds<TAuth>>>
-  getServerSession: () => Promise<GauServerSession<ProviderIds<TAuth>>>
-}
+export type GauAstroLocals<TAuth = unknown> = GauWebLocals<TAuth>
 
-export function AstroAuth<const TProviders extends AuthProvider[]>(
-  auth: CreateAuthOptions<TProviders> | AuthInstance<TProviders>,
-  options: { refresh?: false | RefreshSessionOptions } = {},
-) {
-  const web = createWebAuth(auth, { development: DEV })
+export function AstroAuth<TAuth extends Auth>(auth: TAuth) {
+  const web = createWebAuth(auth)
   const handler: APIRoute = (ctx) => web.handle(ctx.request)
-  const onRequest: MiddlewareHandler = (ctx, next) => {
-    Object.assign(ctx.locals, {
-      getSession: () => web.getSession(ctx.request),
-      getServerSession: () => web.getServerSession(ctx.request),
-    })
-    return options.refresh === false ? next() : web.refresh(ctx.request, next, options.refresh)
-  }
+  const onRequest = ((ctx, next) => {
+    web.attach(ctx.locals, ctx.request)
+    return web.refresh(ctx.request, () => next(), () => ({ setCookies: ctx.cookies.headers() }))
+  }) satisfies MiddlewareHandler
+
   return { ...web, GET: handler, POST: handler, OPTIONS: handler, onRequest }
 }

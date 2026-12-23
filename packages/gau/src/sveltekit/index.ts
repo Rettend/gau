@@ -1,98 +1,21 @@
-import type { Handle, RequestEvent } from '@sveltejs/kit'
-import type { CreateAuthOptions, RefreshSessionOptions } from '../core'
-import type { AuthInstance } from '../core/serverSession'
-import type { AuthProvider } from '../core/providers'
-import { createHandler, REFRESHED_TOKEN_HEADER } from '../core'
-import { createRequestSessionCache, resolveAuth } from '../core/serverSession'
+import type { Handle, RequestHandler } from '@sveltejs/kit'
+import type { Auth } from '../core/createAuth'
+import type { GauWebLocals } from '../core/webAuth'
+import { createWebAuth } from '../core/webAuth'
 
-export { REFRESHED_TOKEN_HEADER }
+export { REFRESHED_TOKEN_HEADER } from '../core/response'
 
-/**
- * Creates GET and POST handlers for SvelteKit.
- *
- * The returned `handle` hook attaches two methods to `event.locals`:
- * - `getSession()` - Returns client-safe session (no tokens). Safe to serialize to browser.
- * - `getServerSession()` - Returns full session with access/refresh tokens. Server-only.
- *
- * @example
- * ```ts
- * // src/routes/api/auth/[...gau]/+server.ts
- * import { SvelteKitAuth } from '@rttnd/gau/sveltekit'
- * import { auth } from '$lib/server/auth'
- *
- * export const { GET, POST, handle } = SvelteKitAuth(auth)
- * ```
- */
-export function SvelteKitAuth<const TProviders extends AuthProvider[]>(optionsOrAuth: CreateAuthOptions<TProviders> | AuthInstance<TProviders>) {
-  const auth = resolveAuth(optionsOrAuth)
+export type GauSvelteKitLocals<TAuth = unknown> = GauWebLocals<TAuth>
 
-  if (!auth.errorRedirect)
-    auth.errorRedirect = '/auth/error'
-
-  void (async () => {
-    try {
-      auth.development = (await import('$app/environment')).dev
-    }
-    catch {
-      auth.development = false
-    }
-  })()
-
-  const handler = createHandler(auth)
-  const sveltekitHandler = (event: RequestEvent) => handler(event.request)
-
-  const handle: Handle = async ({ event, resolve }) => {
-    const { getServerSession, getSession } = createRequestSessionCache(auth, event.request)
-
-    ;(event.locals as any).getServerSession = getServerSession
-    ;(event.locals as any).getSession = getSession
-
-    return resolve(event)
+/** Creates SvelteKit route handlers and a hook that attaches request-local sessions. */
+export function SvelteKitAuth<TAuth extends Auth>(auth: TAuth) {
+  const web = createWebAuth(auth)
+  const handler: RequestHandler = (event) => web.handle(event.request)
+  const handle: Handle = ({ event, resolve }) => {
+    web.attach(event.locals, event.request)
+    // SvelteKit adds cookies set through event.cookies to the headers before resolve returns.
+    return web.refresh(event.request, () => resolve(event))
   }
 
-  return {
-    GET: sveltekitHandler,
-    POST: sveltekitHandler,
-    OPTIONS: sveltekitHandler,
-    handle,
-  }
-}
-
-/**
- * Creates a SvelteKit handle that automatically refreshes sessions.
- * Sets the appropriate header based on how the token was provided:
- * - Cookie → Set-Cookie header
- * - Bearer token → X-Refreshed-Token header (for Tauri/mobile clients)
- *
- * @example
- * ```ts
- * // hooks.server.ts
- * import { sequence } from '@sveltejs/kit/hooks'
- * import { handle as authHandle } from './routes/api/auth/[...gau]/+server'
- * import { createRefreshHandle } from '@rttnd/gau/sveltekit'
- * import { auth } from '$lib/server/auth'
- *
- * export const handle = sequence(authHandle, createRefreshHandle(auth, { threshold: 0.5 }))
- * ```
- */
-export function createRefreshHandle<const TProviders extends AuthProvider[]>(
-  optionsOrAuth: CreateAuthOptions<TProviders> | AuthInstance<TProviders>,
-  options: RefreshSessionOptions = {},
-): Handle {
-  const auth = resolveAuth(optionsOrAuth)
-
-  return async ({ event, resolve }) => {
-    const refreshed = await auth.refreshSession(event.request, options)
-
-    const response = await resolve(event)
-
-    if (refreshed) {
-      if (refreshed.source === 'cookie')
-        response.headers.set('Set-Cookie', refreshed.cookie)
-      else
-        response.headers.set(REFRESHED_TOKEN_HEADER, refreshed.token)
-    }
-
-    return response
-  }
+  return { ...web, GET: handler, POST: handler, OPTIONS: handler, handle }
 }

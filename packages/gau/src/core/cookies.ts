@@ -1,13 +1,31 @@
 import type { SerializeOptions } from 'cookie'
 import { parseCookie, stringifySetCookie } from 'cookie'
 
-export const DEFAULT_COOKIE_SERIALIZE_OPTIONS: SerializeOptions = {
-  encode: encodeURIComponent,
-  path: '/',
-  sameSite: 'lax',
-  secure: true,
-  httpOnly: true,
+interface CookieConfig {
+  cookieOptions: SerializeOptions
+  development: boolean
 }
+
+export function cookiePolicy(
+  auth: CookieConfig,
+  /** `flow` cookies have to arrive on a navigation from a provider or a mail client. */
+  kind: 'session' | 'private' | 'flow' = 'session',
+): SerializeOptions {
+  const { cookieOptions, development } = auth
+  // The cookie serializer also accepts case-insensitive values from JavaScript.
+  const crossSite = typeof cookieOptions.sameSite === 'string' && cookieOptions.sameSite.toLowerCase() === 'none'
+  return {
+    encode: encodeURIComponent,
+    ...cookieOptions,
+    httpOnly: kind !== 'session' || (cookieOptions.httpOnly ?? true),
+    path: cookieOptions.path ?? '/',
+    sameSite: crossSite ? 'none' : kind === 'flow' ? 'lax' : (cookieOptions.sameSite ?? 'lax'),
+    // Browsers require Secure for SameSite=None, including in development.
+    secure: crossSite || (cookieOptions.secure ?? !development),
+  }
+}
+
+export const DEFAULT_COOKIE_SERIALIZE_OPTIONS = cookiePolicy({ cookieOptions: {}, development: false })
 
 export type Cookie = [string, string, SerializeOptions]
 
@@ -22,7 +40,7 @@ export function parseCookies(cookieHeader: string | null | undefined): Map<strin
 }
 
 export class Cookies {
-  #new: Cookie[] = []
+  #new: string[] = []
 
   constructor(
     private readonly requestCookies: Map<string, string>,
@@ -35,31 +53,67 @@ export class Cookies {
 
   set(name: string, value: string, options?: SerializeOptions): void {
     const combinedOptions = { ...this.defaultOptions, ...options }
-    this.#new.push([name, value, combinedOptions])
+    // Reject malformed cookies while the caller can still handle the error.
+    this.#new.push(stringifySetCookie({ ...combinedOptions, name, value }, { encode: combinedOptions.encode ?? encodeURIComponent }))
   }
 
   delete(name: string, options?: Omit<SerializeOptions, 'expires' | 'maxAge'>): void {
     this.set(name, '', { ...options, expires: new Date(0), maxAge: 0 })
   }
 
+  toArray(): string[] {
+    return [...this.#new]
+  }
+
   toHeaders(): Headers {
     const headers = new Headers()
-    for (const [name, value, options] of this.#new)
-      headers.append('Set-Cookie', stringifySetCookie({ ...options, name, value }, { encode: options.encode ?? encodeURIComponent }))
+    for (const cookie of this.#new)
+      headers.append('Set-Cookie', cookie)
 
     return headers
   }
+
+  applyTo(response: Response): Response {
+    const headers = new Headers(response.headers)
+    for (const cookie of this.toHeaders().getSetCookie())
+      headers.append('Set-Cookie', cookie)
+    return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
+  }
 }
 
-export const CSRF_COOKIE_NAME = '__gau-csrf-token'
-export const SESSION_COOKIE_NAME = '__gau-session-token'
-export const SESSION_STASH_COOKIE_NAME = '__gau-session-stash'
-export const SESSION_STRATEGY_COOKIE_NAME = '__gau-session-strategy'
-export const LINKING_TOKEN_COOKIE_NAME = '__gau-linking-token'
-export const PKCE_COOKIE_NAME = '__gau-pkce-code-verifier'
-export const CALLBACK_URI_COOKIE_NAME = '__gau-callback-uri'
-export const PROVIDER_OPTIONS_COOKIE_NAME = '__gau-provider-options'
-export const CLIENT_CHALLENGE_COOKIE_NAME = '__gau-client-challenge'
-export const OAUTH_TRANSACTION_COOKIE_NAME = '__gau-oauth-transaction'
+/** Cookie names for the default production configuration. */
+export const SESSION_COOKIE_NAME = '__Host-gau-session'
+export const SESSION_STASH_COOKIE_NAME = '__Host-gau-session-stash'
+
+/** Resolve the cookie name for the effective auth configuration. */
+export function cookieName(
+  auth: CookieConfig,
+  kind: 'session' | 'session-stash' | 'session-epoch' | `oauth-transaction-${string}` | `email-${string}`,
+): string {
+  const { secure, domain, path } = cookiePolicy(auth)
+  if (!auth.development && secure && !domain && path === '/')
+    return `__Host-gau-${kind}`
+
+  const prefix = secure && domain ? '__Secure-gau-' : '__gau-'
+  return `${prefix}${kind === 'session' ? 'session-token' : kind}`
+}
 
 export const CSRF_MAX_AGE = 60 * 10 // 10 minutes
+
+/** Marks a change of session, so a refresh of the previous session that arrives late is ignored. */
+export function setSessionEpoch(auth: CookieConfig, cookies: Cookies): void {
+  cookies.set(cookieName(auth, 'session-epoch'), crypto.randomUUID(), {
+    ...cookiePolicy(auth, 'private'),
+    maxAge: 400 * 86400,
+  })
+}
+
+/** Signs this browser in. */
+export function setSessionCookies(
+  auth: CookieConfig,
+  cookies: Cookies,
+  { token, maxAge }: { token: string; maxAge: number },
+): void {
+  cookies.set(cookieName(auth, 'session'), token, { maxAge })
+  setSessionEpoch(auth, cookies)
+}

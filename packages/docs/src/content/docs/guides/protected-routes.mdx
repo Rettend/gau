@@ -1,63 +1,166 @@
 ---
-title: Protected Routes
-description: Keep routes behind authentication on both the client and the server.
+title: Protected routes
+description: Show pages only to signed-in users, on the client and on the server.
 ---
 
-import { Tabs, TabItem } from '@astrojs/starlight/components'
-import Aside from 'starlight-plugin-icons/components/Aside.astro'
+import { Tabs, TabItem, Aside } from '@/components'
 
-Protecting routes ensures that only authenticated users can access them.
+Protect a page in two places:
 
-`gau` supports both client-side guards for better UX and server-side checks for security.
+- On the server, check the session before you load data or render the page. This is what keeps data away from people who aren't signed in.
+- On the client, wrap the page in a guard so that signing out or an expired session sends the user away without a reload, and so pages that render only in the browser don't flash their content.
 
-**You should use both.**
+A client guard only hides the page. Check the session again in every server endpoint, load function and server function that returns private data.
 
-## Client-Side
+## Server-side
 
-Client-side guards keep the session reactive and prevent flickers when navigating within your app.
-
-<Aside type="note">
-  Use layouts to protect a group of routes.
-</Aside>
+Framework middleware adds `getSession()` to the request's locals. It returns the [client-safe session](/guides/session-management/#reading-the-session), with `user` set to `null` when nobody is signed in.
 
 <Tabs syncKey="framework">
   <TabItem label="SvelteKit">
-    Wrap the page in the `<Protected>` component.
+    ```ts title="src/routes/dashboard/+page.server.ts"
+    import type { PageServerLoad } from './$types'
+    import { redirect } from '@sveltejs/kit'
 
-    ```svelte title="src/routes/dashboard/+page.svelte"
-    <script lang='ts'>
-      import Protected from '@rttnd/gau/client/svelte/Protected.svelte'
-      import { useAuth } from '$lib/auth'
+    export const load: PageServerLoad = async ({ locals }) => {
+      const session = await locals.getSession()
+      if (!session.user)
+        redirect(302, '/login')
 
-      const auth = useAuth()
-    </script>
-
-    <Protected redirectTo='/'>
-      <h1>Dashboard</h1>
-      <p>Welcome, {auth.session?.user?.name}!</p>
-    </Protected>
-    ```
-
-    `<Protected>` props:
-
-    - `redirectTo` (optional): where to send unauthenticated visitors. Defaults to `'/'`.
-    - `fallback` (optional): a Svelte snippet rendered while loading or when blocked.
-
-    ```svelte
-    <Protected redirectTo='/login' fallback={() => <div>Loading...</div>}>
-      <!-- page content -->
-    </Protected>
+      return { session }
+    }
     ```
   </TabItem>
 
-  <TabItem label="SolidStart">
-    Use the `Protected` helper to create a wrapper component per route.
+  <TabItem label="Solid">
+    ```tsx title="src/routes/dashboard.tsx"
+    import type { RouteDefinition } from '@solidjs/router'
+    import { query } from '@solidjs/router'
+    import { getRequestEvent, redirect } from '@solidjs/web'
+    import { createSignal } from 'solid-js'
+
+    const getUser = query(async () => {
+      'use server'
+      const event = getRequestEvent()
+      if (!event)
+        throw new Error('Missing request event')
+      const session = await event.locals.getSession()
+      if (!session.user)
+        throw redirect('/login')
+      return session.user
+    }, 'dashboard-user')
+
+    export const route = {
+      preload: () => getUser(),
+    } satisfies RouteDefinition
+
+    export default function Dashboard() {
+      const [user] = createSignal(() => getUser())
+      return <h1>Welcome, {user().name}!</h1>
+    }
+    ```
+  </TabItem>
+
+  <TabItem label="Marko">
+    ```ts title="src/routes/dashboard/+handler.ts"
+    import { gau } from '../../server/auth'
+
+    export const GET = Run.GET(async (ctx, next) => {
+      const session = await gau.getSession(ctx.request)
+      if (!session.user)
+        return ctx.redirect('/login')
+
+      return next({ session })
+    })
+    ```
+  </TabItem>
+
+  <TabItem label="Astro">
+    ```astro title="src/pages/dashboard.astro"
+    ---
+    export const prerender = false
+
+    const { user } = await Astro.locals.getSession()
+    if (!user)
+      return Astro.redirect('/login')
+    ---
+
+    <h1>Welcome, {user.name}!</h1>
+    ```
+  </TabItem>
+
+  <TabItem label="Bun.serve">
+    ```ts title="src/index.ts"
+    const dashboard = page(async (request) => {
+      const session = await gau.getSession(request)
+      if (!session.user)
+        return Response.redirect(new URL('/login', request.url), 302)
+
+      return Response.json({ user: session.user })
+    })
+    ```
+
+    `page` is the wrapper from the [Bun.serve](/integrations/bun-serve/#add-the-middleware) setup.
+  </TabItem>
+
+  <TabItem label="Elysia">
+    ```ts title="src/index.ts"
+    const dashboard = page(async (request) => {
+      const session = await gau.getSession(request)
+      if (!session.user)
+        return Response.redirect(new URL('/login', request.url), 302)
+
+      return Response.json({ user: session.user })
+    })
+    ```
+
+    `page` is the wrapper from the [Elysia](/integrations/elysia/#add-the-middleware) setup.
+  </TabItem>
+</Tabs>
+
+These examples need the middleware from your framework's [setup page](/integrations/), which also shows how to type `locals`.
+
+## Client-side
+
+<Tabs syncKey="framework">
+  <TabItem label="SvelteKit">
+    Wrap the page in the `Protected` component:
+
+    ```svelte title="src/routes/dashboard/+page.svelte"
+    <script lang='ts'>
+      import type { Auth } from '$lib/server/auth'
+      import { useAuth } from '@rttnd/gau/client/svelte'
+      import Protected from '@rttnd/gau/client/svelte/Protected.svelte'
+
+      const auth = useAuth<Auth>()
+    </script>
+
+    <Protected redirectTo='/login'>
+      {#snippet fallback()}
+        <p>Loading...</p>
+      {/snippet}
+
+      <h1>Dashboard</h1>
+      <p>Welcome, {auth.session.user?.name}!</p>
+    </Protected>
+    ```
+
+    `Protected` takes two optional props:
+
+    - `redirectTo`: where to send visitors who aren't signed in. Defaults to `'/'`.
+    - `fallback`: a snippet shown while the session loads and while a signed-out visitor is redirected.
+
+    `Protected` navigates with SvelteKit's `goto`, so it only works in SvelteKit apps.
+  </TabItem>
+
+  <TabItem label="Solid">
+    Pass the page component to `Protected`:
 
     ```tsx title="src/routes/dashboard.tsx"
-    import { Protected } from '@rttnd/gau/client/solid'
+    import { Protected } from '@rttnd/gau/client/solid/Protected'
     import { useAuth } from '~/lib/auth'
 
-    export default Protected(Page, '/')
+    export default Protected(Page, '/login')
 
     function Page() {
       const auth = useAuth()
@@ -65,70 +168,96 @@ Client-side guards keep the session reactive and prevent flickers when navigatin
       return (
         <div>
           <h1>Dashboard</h1>
-          <p>Welcome, {session().user?.name}!</p>
+          <p>Welcome, {auth.session().user?.name}!</p>
         </div>
       )
     }
     ```
 
-    Provide a fallback component to render a custom loading or blocked state instead of redirecting:
+    The second argument is either a path or a component:
+
+    - A path, such as `'/login'`: visitors who aren't signed in are sent there. This is the default, with `'/'`.
+    - A component: it is shown to visitors who aren't signed in, and nobody is redirected.
 
     ```tsx
-    export default Protected(
-      () => <Dashboard />,
-      () => <div>Loading...</div>
-    )
+    export default Protected(Page, () => <p>Sign in to see your dashboard.</p>)
     ```
+
+    `Protected` shows nothing while the session loads. Your page component receives the session accessor as its argument, if you prefer that to `useAuth()`.
+  </TabItem>
+
+  <TabItem label="Marko">
+    Send signed-out visitors away in a `<script>`, and render the page only when there is a user:
+
+    ```marko title="src/routes/dashboard/+page.marko"
+    import GauAuth from "@rttnd/gau/client/marko/Auth.marko";
+
+    <GauAuth/auth session=$global.data.session/>
+    <script>
+      if (!auth.isLoading && !auth.session.user) location.replace("/login");
+    </script>
+
+    <if=auth.session.user>
+      <h1>Dashboard</h1>
+      <p>Welcome, ${auth.session.user.name}!</p>
+    </if>
+    ```
+  </TabItem>
+
+  <TabItem label="Astro">
+    The server check covers every page load. To also react when the session ends while the page is open, add a browser script:
+
+    ```astro title="src/pages/dashboard.astro"
+    <script>
+      import { createAuthClient } from '@rttnd/gau/client/vanilla'
+
+      const auth = createAuthClient({ baseUrl: '/api/auth' })
+
+      auth.onSessionChange((session) => {
+        if (!session.user)
+          window.location.replace('/login')
+      })
+      await auth.refreshSession()
+    </script>
+    ```
+
+    The `Protected` components need SvelteKit's or Solid's router, so they don't work in islands.
+  </TabItem>
+
+  <TabItem label="Vanilla">
+    Hide the content in your HTML, and show it once the session has loaded:
+
+    ```html title="dashboard.html"
+    <main id="dashboard" hidden>
+      <h1>Dashboard</h1>
+    </main>
+    ```
+
+    ```ts title="src/client/dashboard.ts"
+    import { auth } from './auth'
+
+    const dashboard = document.querySelector<HTMLElement>('#dashboard')!
+
+    auth.onSessionChange((session) => {
+      dashboard.hidden = !session.user
+      if (!session.user)
+        window.location.replace('/login')
+    })
+    await auth.refreshSession()
+    ```
+
+    `auth` is the client from the [vanilla client](/integrations/vanilla/#create-the-client) setup.
+  </TabItem>
+
+  <TabItem label="Bun.serve">
+    Use the [vanilla client](/integrations/vanilla/) in the browser, as in the Vanilla tab.
+  </TabItem>
+
+  <TabItem label="Elysia">
+    Use the [vanilla client](/integrations/vanilla/) in the browser, as in the Vanilla tab.
   </TabItem>
 </Tabs>
 
-## Server-Side
-
-Check session on the server to avoid rendering protected pages at all when the user is not signed in.
-
-<Tabs syncKey="framework">
-  <TabItem label="SvelteKit">
-    Example:
-
-    ```ts title="src/routes/dashboard/+page.server.ts"
-    import type { PageServerLoad } from './$types'
-    import { redirect } from '@sveltejs/kit'
-
-    export const load: PageServerLoad = async ({ locals }) => {
-      const session = await locals.getSession()
-      if (!session?.user)
-        throw redirect(302, '/login')
-
-      return { session }
-    }
-    ```
-  </TabItem>
-
-  <TabItem label="SolidStart">
-    Example:
-
-    ```tsx title="src/routes/dashboard.tsx"
-    import type { RouteDefinition } from '@solidjs/router'
-    import { query, createAsync, redirect } from '@solidjs/router'
-    import { getRequestEvent } from 'solid-js/web'
-
-    const getSession = query(async () => {
-      'use server'
-      const event = getRequestEvent()
-      const session = await event.locals.getSession()
-      if (!session?.user)
-        throw redirect('/login')
-      return session
-    }, 'session')
-
-    export const route = {
-      preload: () => getSession(),
-    } satisfies RouteDefinition
-
-    export default function Dashboard() {
-      const session = createAsync(() => getSession())
-      return <div>Welcome, {session()?.user?.name}!</div>
-    }
-    ```
-  </TabItem>
-</Tabs>
+<Aside type="note">
+  Put the guard in a layout to protect a group of routes at once.
+</Aside>

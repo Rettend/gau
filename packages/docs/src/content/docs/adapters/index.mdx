@@ -1,104 +1,52 @@
 ---
-title: Database Adapters
-description: How to use database adapters with gau.
+title: Database adapters
+description: The adapters that store gau's users and accounts, and how to write your own.
 ---
 
-import IconLink from 'starlight-plugin-icons/components/IconLink.astro'
+import { IconLink, IconLinkGroup } from '@/components'
 
-`gau` can work with any database, though currently no databases are supported directly.
+An adapter stores users, their linked accounts and short-lived verification records. You pass it to `createAuth` as `adapter`.
 
-It's adviced to use an ORM, which abstracts the database away. `gau` currently supports Drizzle with SQLite and PostgreSQL drivers.
+gau has two adapters:
 
-<div class="row">
-  <IconLink href="/adapters/drizzle/" icon="i-icons:drizzle" title="Drizzle" flat />
-</div> 
+- **Drizzle** (`@rttnd/gau/adapters/drizzle`) works with Drizzle ORM 1.0 on SQLite and PostgreSQL. Use it for real apps.
+- **Memory** (`MemoryAdapter()` from `@rttnd/gau/adapters/memory`) keeps everything in the server's memory. Use it for tests and local development. Its data is lost when the server restarts, and it can't be shared between server processes.
 
-The `createAuth` function not only sets up your authentication logic but also returns a set of database methods from your adapter, allowing you to interact with your user data directly.
+<IconLinkGroup>
+  <IconLink href="/adapters/drizzle/" icon="local:drizzle" title="Drizzle" />
+</IconLinkGroup>
 
-## Database Methods
+## Database methods
 
-Here are the methods returned by `createAuth`, which you can use in your application's server-side logic:
+`auth.adapter` exposes the adapter's methods, so server code can read and change users directly:
 
-### `getUser`
-
-> **Type**: `(id: string) => Promise<User | null>`
-
-Retrieves a user by their unique ID.
-
-### `getUserByEmail`
-
-> **Type**: `(email: string) => Promise<User | null>`
-
-Finds a user by their email address.
-
-### `getUserByAccount`
-
-> **Type**: `(provider: string, providerAccountId: string) => Promise<User | null>`
-
-Fetches a user based on their linked OAuth account.
-
-### `getAccounts`
-
-> **Type**: `(userId: string) => Promise<Account[]>`
-
-Retrieves all accounts linked to a user.
-
-### `getUserAndAccounts`
-
-> **Type**: `(userId: string) => Promise<{ user: User, accounts: Account[] } | null>`
-
-Retrieves a user and all their linked accounts in a single call.
-
-### `createUser`
-
-> **Type**: `(data: NewUser) => Promise<User>`
-
-Creates a new user in the database.
-
-### `linkAccount`
-
-> **Type**: `(data: NewAccount) => Promise<void>`
-
-Links an OAuth account to an existing user.
-
-### `unlinkAccount`
-
-> **Type**: `(provider: string, providerAccountId: string) => Promise<void>`
-
-Unlinks an OAuth account from a user.
-
-### `updateUser`
-
-> **Type**: `(data: Partial<User> & { id: string }) => Promise<User>`
-
-Updates a user's information.
-
-### `deleteUser`
-
-> **Type**: `(id: string) => Promise<void>`
-
-Deletes a user from the database.
-
-## Extending the Schema
-
-You can add custom fields to `gau`-managed tables using a `d.ts` file.
-
-#### 1. Update Schema
-
-Add your custom columns to the Drizzle schema.
-
-```ts title="schema.ts" ins={5}
-import { snakeCase, text } from 'drizzle-orm/sqlite-core'
-
-export const Users = snakeCase.table('users', {
-  // ... 
-  nickname: text(),
-})
+```ts
+const user = await auth.adapter.getUserByEmail('ada@example.com')
+if (user)
+  await auth.adapter.updateUser({ id: user.id, name: 'Ada Lovelace' })
 ```
 
-#### 2. Augment Types
+These methods bypass sign-in hooks and application policy. To link an account, use the [client linking flow](/guides/account-linking/#link-and-unlink-from-your-app).
 
-Create a declaration file to override the default `User` interface. This ensures `auth.session.user.nickname` is typed correctly.
+- `getUser(id)`: returns the user, or `null`.
+- `getUserByEmail(email)`: finds a user by email, ignoring case and surrounding spaces. Returns `null` if there is none, and throws if more than one user matches.
+- `getUserByAccount(provider, providerAccountId)`: returns the user who owns that account, or `null`.
+- `getAccounts(userId)`: returns the user's linked accounts, including their provider tokens.
+- `getUserAndAccounts(userId)`: returns `{ user, accounts }` in one call, or `null`.
+- `createUser(data)`: creates a user. Pass `id` to choose the ID; otherwise the adapter generates a UUID.
+- `updateUser(data)`: updates the user with that `id` and returns the result. Changing the email clears `emailVerified` unless you explicitly supply it. Only set it to `true` after verifying the new address. Use `auth.revokeSessions` to change the session version.
+- `deleteUser(id)`: deletes the user and their accounts.
+
+For account removal and session revocation, use the methods on `auth`:
+
+- `auth.unlinkAccount(userId, provider)`: removes the user's account for that provider. It refuses to remove a provider listed in `linking.preventUnlink`, the user's last account or their last sign-in method. In a request handler, check that the session may change sign-in methods or use the [unlink route](/reference/core-api/#routes).
+- `auth.revokeSessions(userId)`: ends every session of the user. Returns `false` when the user doesn't exist.
+
+## Adding columns to users
+
+To store more data on users, add columns to the users table. With Drizzle, use the [`userColumns` option](/adapters/drizzle/#add-your-own-columns) of `gauSchema()`.
+
+Then add the fields to gau's `User` type in a declaration file:
 
 ```ts title="src/gau.d.ts"
 import '@rttnd/gau'
@@ -109,3 +57,86 @@ declare module '@rttnd/gau' {
   }
 }
 ```
+
+Extra columns are part of the server-side user, which you get from `auth.adapter.getUser()` and `getServerSession()`. They aren't sent to the client: the client session and its type only include gau's own user fields and fields added by [plugins](/guides/plugins/). To show a column in the client, return it from a plugin's `user` function.
+
+## Writing an adapter
+
+A custom adapter is an object that implements the `Adapter` interface from `@rttnd/gau`. Every member is required. The [memory adapter](https://github.com/Rettend/gau/blob/main/packages/gau/src/adapters/memory/index.ts) is a short, complete example.
+
+```ts
+import type { Adapter } from '@rttnd/gau'
+
+export function MyAdapter(): Adapter {
+  return {
+    // ...
+  }
+}
+```
+
+gau decides what a sign-in changes, and the adapter writes it. For each write, gau passes the state it read. The adapter checks that this state is still current and writes everything in one transaction, or writes nothing.
+
+### Storage rules
+
+Enforce these with unique indexes, so that they also hold when several servers write at once:
+
+- User IDs are unique.
+- Emails are unique after trimming and lowercasing. Users can have no email.
+- An account is unique by `provider` and `providerAccountId`.
+- A user has at most one account per `provider`.
+
+One rule spans both tables: an address can't be one user's email and another user's `email` account. When a write has a `claimEmail`, check both tables inside the transaction, and make transactions that claim the same address run one after another, for example with a lock on the address.
+
+### Reads
+
+- `getUser(id)`, `getUserByAccount(provider, providerAccountId)` and `getUserAndAccounts(userId)` return `null` when nothing matches. `getAccounts(userId)` returns an empty list.
+- `getUserByEmail(email)` ignores case and surrounding spaces. Throw if more than one user matches.
+
+Users must include `sessionVersion`, an integer that starts at `0`. gau compares it with the version stored in each session.
+
+### Creating a user at sign-in
+
+`createUserWithAccount({ user, account, claimEmail })` inserts a new user with the given `id`, and their first account. If the ID, the email, the account or `claimEmail` is already taken, write nothing and return `'conflict'`. Otherwise return the stored user.
+
+### Committing a sign-in
+
+`commitSignIn({ expected, account, isNewAccount, update, claimEmail })` saves a sign-in or a link for an existing user. In one transaction:
+
+1. Check that the stored user still has the `email`, `emailVerified`, `role` and `sessionVersion` in `expected`. Treat `null` and `undefined` as equal.
+2. If `claimEmail` is set, check that no other user has the address as their email or as their `email` account.
+3. If `isNewAccount` is `true`, insert `account` for the user. If it is `false`, check that the account belongs to the user and update its token fields: `undefined` keeps the stored value and `null` clears it. Don't compare the stored tokens.
+4. Apply `update` to the user and return the stored user.
+
+If a check fails, the user is gone or the account is already taken, write nothing and return `'conflict'`. gau then reads the records again to choose the error it returns.
+
+### Unlinking an account
+
+`unlinkAccount({ userId, provider, providerAccountId, loginProviders })` deletes an account in one transaction and returns:
+
+- `'unlinked'` when it deleted the account.
+- `'not_found'` when the user has no such account.
+- `'last_account'` when it is the user's only account.
+- `'last_login'` when `loginProviders` includes its provider but none of the user's other providers.
+
+Calls for the same user must run one after another, for example with a lock on the user, so that two of them can't remove the last two logins.
+
+After deleting the account, set the user's `emailVerified` to `false`, unless a remaining `email` account has the user's address as its `providerAccountId`.
+
+### Other writes
+
+- `rotateAccount(expected, next)` saves the tokens from a [provider token refresh](/guides/refresh-tokens/#get-an-access-token). In one atomic step, write the token fields of `next` only if the owner, provider, provider account ID, access token, refresh token and expiry still match `expected`. Return whether it wrote.
+- `incrementSessionVersion(id)` atomically adds 1 to the user's `sessionVersion`. Return `false` if the user doesn't exist.
+
+gau never calls the last three methods. They let your app manage users through `auth.adapter`:
+
+- `createUser(data)` uses `data.id` when it is set and generates an ID otherwise. Throw if the ID is taken, or if another user has the address as their email or as their `email` account.
+- `updateUser(data)` ignores `sessionVersion`. If the email changes and `data` has no `emailVerified`, set it to `false`. Throw if the user doesn't exist, or if another user has the address, as in `createUser`.
+- `deleteUser(id)` deletes the user and their accounts.
+
+### Verification records
+
+`verification` stores one-time codes, email sign-in attempts and email sending limits. Use storage that all your server processes share. It has three methods, and times are Unix milliseconds:
+
+- `get(id)` returns the record `{ id, value, expiresAt, version }`, or `null`.
+- `set(record, expectedVersion)` is an atomic compare-and-set. When `expectedVersion` is `null`, insert the record only if none has that ID. Otherwise replace it only if the stored `version` equals `expectedVersion`. Return whether it wrote.
+- `deleteExpired(now)` deletes records whose `expiresAt` is at or before `now`.

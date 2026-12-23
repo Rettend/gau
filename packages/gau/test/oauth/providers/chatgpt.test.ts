@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 import { ChatGPT } from '../../../src/oauth'
 import { clientId, oidcFixture, redirectUri } from '../oidc.fixture'
+import { authorizationContext, callbackContext } from '../provider.fixture'
 
 describe('ChatGPT web provider', () => {
   let fixture: Awaited<ReturnType<typeof oidcFixture>>
@@ -30,10 +31,10 @@ describe('ChatGPT web provider', () => {
     ]
     const params = Object.fromEntries(protectedKeys.map((key) => [key, 'attacker']))
     const provider = ChatGPT({ clientId, redirectUri, params: { ...params, prompt: 'login' } })
-    const url = await provider.getAuthorizationUrl('state', 'verifier', {
+    const url = await provider.getAuthorizationUrl({
+      ...authorizationContext('https://attacker.example'),
       nonce: 'nonce',
       params: { ...params, login_hint: 'person@example.com' },
-      redirectUri: 'https://attacker.example',
     })
     expect(url.origin).toBe('https://auth.openai.com')
     expect(url.searchParams.get('client_id')).toBe(clientId)
@@ -52,12 +53,12 @@ describe('ChatGPT web provider', () => {
 
   it('requires identity scopes and a transaction nonce', async () => {
     const provider = ChatGPT({ clientId, redirectUri })
-    await expect(provider.getAuthorizationUrl('state', 'verifier')).rejects.toThrow('transaction')
+    await expect(provider.getAuthorizationUrl({ ...authorizationContext(redirectUri), nonce: '' })).rejects.toThrow('transaction')
     for (const scopes of [['email'], ['openid', 'offline_access'], ['openid', 'api.connectors']])
-      await expect(provider.getAuthorizationUrl('state', 'verifier', { nonce: 'nonce', scopes })).rejects.toThrow(
+      await expect(ChatGPT({ clientId, redirectUri, scopes }).getAuthorizationUrl({ ...authorizationContext(redirectUri), nonce: 'nonce' })).rejects.toThrow(
         'identity scopes',
       )
-    await expect(provider.validateCallback('code', 'verifier')).rejects.toThrow('nonce')
+    await expect(provider.validateCallback({ ...callbackContext(redirectUri), nonce: '' })).rejects.toThrow('nonce')
   })
 
   it.each([undefined, 'secret:with spaces+%'])(
@@ -65,15 +66,9 @@ describe('ChatGPT web provider', () => {
     async (clientSecret) => {
       const rawToken = await fixture.signIdentity()
       fixture.setTokens({ id_token: rawToken, access_token: 'unexpected-access', refresh_token: 'unexpected-refresh' })
-      const result = await ChatGPT({ clientId, clientSecret, redirectUri }).validateCallback(
-        'code',
-        'verifier',
-        undefined,
-        undefined,
-        {
-          nonce: 'nonce',
-        },
-      )
+      const result = await ChatGPT({ clientId, clientSecret, redirectUri }).validateCallback({
+        ...callbackContext(redirectUri), nonce: 'nonce',
+      })
       const requests = fixture.fetch.mock.calls.filter(([url]) => url === fixture.metadata.token_endpoint)
       expect(requests).toHaveLength(1)
       const request = requests[0]![1]!
@@ -88,7 +83,7 @@ describe('ChatGPT web provider', () => {
         expect(headers.get('Authorization')).toBe(`Basic ${btoa(`${clientId}:${encodedSecret}`)}`)
         expect(body.toString()).not.toContain(clientSecret)
       }
-      expect(result.identityOnly).toBe(true)
+      expect(result.tokens).toBeNull()
       expect(result.user.id).toMatch(/^[a-f0-9]{64}$/)
       expect(result.user).toMatchObject({
         name: 'Person',
@@ -96,8 +91,6 @@ describe('ChatGPT web provider', () => {
         emailVerified: true,
         avatar: 'https://example.com/avatar.png',
       })
-      expect(result.tokens.data).toEqual({})
-      expect(() => result.tokens.accessToken()).toThrow()
       expect(JSON.stringify(result)).not.toContain(rawToken)
       expect(result.user.raw).toMatchObject({ issuer: 'https://auth.openai.com', clientId, sub: 'subject' })
     },
@@ -117,25 +110,18 @@ describe('ChatGPT web provider', () => {
         picture: undefined,
       }),
     })
-    const first = await ChatGPT({ clientId, redirectUri }).validateCallback('code', 'verifier', undefined, undefined, {
-      nonce: 'nonce',
-    })
+    const context = { ...callbackContext(redirectUri), nonce: 'nonce' }
+    const first = await ChatGPT({ clientId, redirectUri }).validateCallback(context)
     expect(first.user).toMatchObject({ name: '', email: null, emailVerified: null, avatar: null })
     fixture.setTokens({ id_token: await fixture.signIdentity({ aud: 'other-client' }) })
-    const second = await ChatGPT({ clientId: 'other-client', redirectUri }).validateCallback(
-      'code',
-      'verifier',
-      undefined,
-      undefined,
-      { nonce: 'nonce' },
-    )
+    const second = await ChatGPT({ clientId: 'other-client', redirectUri }).validateCallback(context)
     expect(second.user.id).not.toBe(first.user.id)
   })
 
   it('rejects a response without an ID token', async () => {
     fixture.setTokens({ access_token: 'access' })
     await expect(
-      ChatGPT({ clientId, redirectUri }).validateCallback('code', 'verifier', undefined, undefined, { nonce: 'nonce' }),
+      ChatGPT({ clientId, redirectUri }).validateCallback({ ...callbackContext(redirectUri), nonce: 'nonce' }),
     ).rejects.toThrow('ID token')
   })
 })

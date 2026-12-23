@@ -9,7 +9,7 @@ bun install
 bun run build
 ```
 
-Copy `.env.example` to `.env` in this directory. Set a random auth secret and the credentials for the providers you want to try. Callback URLs use `http://localhost:4321/api/auth/callback/PROVIDER`, for example:
+Copy `.env.example` to `.env` in this directory. Set `AUTH_SECRET` to a random secret of at least 32 bytes and add credentials for the providers you want to try. Callback URLs use `http://localhost:4321/api/auth/callback/PROVIDER`, for example:
 
 - GitHub: `http://localhost:4321/api/auth/callback/github`
 - Google: `http://localhost:4321/api/auth/callback/google`

@@ -1,11 +1,11 @@
 import process from 'node:process'
 import { MemoryAdapter } from '@rttnd/gau/adapters/memory'
-import { createAuth } from '@rttnd/gau/core'
+import { createAuth, createWebAuth } from '@rttnd/gau'
 import { GitHub, Google } from '@rttnd/gau/oauth'
+import { lastUsedProvider } from '@rttnd/gau/plugins/lastUsedProvider'
 
-export const auth = createAuth({
+const auth = createAuth({
   adapter: MemoryAdapter(),
-  errorRedirect: '/auth/error',
   providers: [
     GitHub({
       clientId: process.env.AUTH_GITHUB_ID!,
@@ -19,7 +19,8 @@ export const auth = createAuth({
   jwt: {
     secret: process.env.AUTH_SECRET!,
   },
-  trustHosts: 'all',
+  plugins: [lastUsedProvider()],
+  errorRedirect: '/auth/error',
 })
 
-export type Auth = typeof auth
+export const gau = createWebAuth(auth)

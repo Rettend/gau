@@ -1,31 +1,69 @@
 import { describe, expect, it, vi } from 'vite-plus/test'
-import { NULL_SESSION } from '../../src/core'
-import { createRequestSessionCache, resolveServerSession } from '../../src/core/serverSession'
+import { MemoryAdapter } from '../../src/adapters/memory'
+import { createAuth } from '../../src'
+import { createRequestSessionCache } from '../../src/core/serverSession'
 
 function createAuthStub(overrides: Record<string, unknown> = {}) {
   return {
     providerMap: new Map([['github', {}], ['google', {}]]),
-    signJWT: vi.fn(),
+    plugins: [],
+    cookieOptions: {},
+    development: false,
+    linking: { preventUnlink: [] },
     validateSession: vi.fn(),
     ...overrides,
   } as any
 }
 
-describe('serverSession helpers', () => {
-  it('returns NULL_SESSION with configured providers when no token is present', async () => {
+describe('request session cache', () => {
+  it('gives a signed-out request a null server session and a client session with the providers', async () => {
     const auth = createAuthStub()
+    const cache = createRequestSessionCache(auth, new Request('http://localhost'))
 
-    await expect(resolveServerSession(auth, new Request('http://localhost'))).resolves.toEqual({
-      ...NULL_SESSION,
+    await expect(cache.getServerSession()).resolves.toBeNull()
+    await expect(cache.getSession()).resolves.toEqual({
+      user: null,
+      session: null,
+      accounts: null,
       providers: ['github', 'google'],
+      linkProviders: [],
     })
+    expect(auth.validateSession).not.toHaveBeenCalled()
+  })
+
+  it('gives a null server session for a token that no longer validates', async () => {
+    const auth = createAuthStub({ validateSession: vi.fn().mockResolvedValue(null) })
+    const cache = createRequestSessionCache(auth, new Request('http://localhost', {
+      headers: { Authorization: 'Bearer stale' },
+    }))
+
+    await expect(cache.getServerSession()).resolves.toBeNull()
+    await expect(cache.getSession()).resolves.toMatchObject({ user: null })
+    expect(auth.validateSession).toHaveBeenCalledOnce()
+  })
+
+  it('propagates an adapter failure to both helpers instead of returning a guest', async () => {
+    const adapter = MemoryAdapter()
+    const auth = createAuth({ adapter, providers: [], jwt: { secret: 'test-auth-secret-at-least-32-bytes' } })
+    const user = await adapter.createUser({})
+    const { token } = await auth.issueSession(user.id)
+    const error = new Error('Database unavailable')
+    const lookup = vi.spyOn(adapter, 'getUserAndAccounts').mockRejectedValue(error)
+    const cache = createRequestSessionCache(auth, new Request('https://app.test/', {
+      headers: { Authorization: `Bearer ${token}` },
+    }))
+
+    const failure = { code: 'SESSION_VALIDATION_FAILED', cause: error }
+    await expect(cache.getSession()).rejects.toMatchObject(failure)
+    await expect(cache.getServerSession()).rejects.toMatchObject(failure)
+    expect(lookup).toHaveBeenCalledOnce()
   })
 
   it('shares one validation pass between cached server and client sessions', async () => {
     const auth = createAuthStub({
       validateSession: vi.fn().mockResolvedValue({
         user: { id: '1' },
-        session: { id: 'jwt-token', sub: '1', iat: 111, exp: 222 },
+        session: { internal: 'private', sub: '1', iat: 111, exp: 222 },
         accounts: [{ provider: 'github', providerAccountId: '123', accessToken: 'secret-token' }],
       }),
     })
@@ -39,45 +77,12 @@ describe('serverSession helpers', () => {
     const clientSession = await cache.getSession()
 
     expect(serverSession).toBe(sameServerSession)
-    expect(serverSession.providers).toEqual(['github', 'google'])
+    expect(serverSession).not.toHaveProperty('providers')
     expect(clientSession.session).toEqual({ sub: '1', iat: 111, exp: 222 })
     expect(clientSession.session).not.toHaveProperty('id')
-    expect(clientSession.accounts).toEqual([{ provider: 'github', providerAccountId: '123' }])
+    expect(clientSession.accounts).toEqual([{ provider: 'github', providerAccountId: '123', canUnlink: false }])
     expect(clientSession.providers).toEqual(['github', 'google'])
     expect(auth.validateSession).toHaveBeenCalledTimes(1)
     expect(auth.validateSession).toHaveBeenCalledWith('token-1')
-  })
-
-  it('reuses preloaded server sessions without revalidating', async () => {
-    const auth = createAuthStub()
-    const preloaded = {
-      user: { id: '2' },
-      session: { id: 'jwt-token', sub: '2', iat: 111, exp: 222 },
-      accounts: [{ userId: '2', provider: 'google', providerAccountId: '456', accessToken: 'secret-token' }],
-      providers: ['github', 'google'],
-    }
-
-    const cache = createRequestSessionCache(auth, new Request('http://localhost'), preloaded)
-
-    await expect(cache.getServerSession()).resolves.toBe(preloaded)
-    await expect(cache.getSession()).resolves.toEqual({
-      user: { id: '2' },
-      session: { sub: '2', iat: 111, exp: 222 },
-      accounts: [{ provider: 'google', providerAccountId: '456' }],
-      providers: ['github', 'google'],
-    })
-    expect(auth.validateSession).not.toHaveBeenCalled()
-  })
-
-  it('returns an isolated providers array for each resolved session', async () => {
-    const auth = createAuthStub()
-
-    const first = await resolveServerSession(auth, new Request('http://localhost'))
-    first.providers?.push('discord' as any)
-
-    await expect(resolveServerSession(auth, new Request('http://localhost'))).resolves.toEqual({
-      ...NULL_SESSION,
-      providers: ['github', 'google'],
-    })
   })
 })

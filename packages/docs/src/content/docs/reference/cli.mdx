@@ -1,10 +1,39 @@
 ---
 title: CLI
-description: CLI reference for gau.
-sidebar:
-  badge:
-    text: Todo
-    variant: caution
+description: Generate signing secrets and Drizzle schemas with the gau command.
 ---
 
-Coming soon.
+The `gau` command comes with `@rttnd/gau`. Run it with your package manager's runner, such as `bunx gau` or `npx gau`. Without a command, it prints its usage.
+
+## gau secret
+
+```sh
+bunx gau secret
+```
+
+Prints a random 32-byte secret, base64url-encoded, as an `AUTH_SECRET=...` line for your `.env` file. Pass it to [`jwt.secret`](/guides/configuration/#jwtsecret) in `createAuth`; gau doesn't read `AUTH_SECRET` on its own.
+
+```sh
+bunx gau secret --es256
+```
+
+Prints an ES256 private key (base64url-encoded PKCS#8) as `AUTH_SECRET`, followed by its public key (base64url-encoded SPKI). Use the private key as `jwt.secret` and set `jwt.algorithm` to `'ES256'`. Other services can verify sessions with the public key, or fetch it from `GET /api/auth/jwks`.
+
+## gau schema
+
+```sh
+bunx gau schema --dialect sqlite --out src/db/gau-schema.ts
+```
+
+Writes a TypeScript file that defines gau's tables for the [Drizzle](/adapters/drizzle/) adapter with `gauSchema()`:
+
+```ts title="src/db/gau-schema.ts"
+import { gauSchema } from '@rttnd/gau/adapters/drizzle/sqlite'
+
+export const { users, accounts, verification } = gauSchema()
+```
+
+- `--dialect` is required: `sqlite` or `pg` (PostgreSQL).
+- `--out` is the file to write. The command fails rather than overwrite an existing file. Without `--out`, it prints the schema.
+
+The command doesn't touch your database. Generate and apply the migration with Drizzle Kit, as described on the [Drizzle](/adapters/drizzle/) page.

@@ -1,12 +1,55 @@
-import type { Adapter } from '../../src/core'
+import type { Adapter } from '../../src'
 import { beforeEach, describe, expect, it } from 'vite-plus/test'
 import { MemoryAdapter } from '../../src/adapters/memory'
+import { sessionRevocationTests } from './sessionRevocation'
+import { signInTests } from './signIn'
+import { unlinkTests } from './unlink'
+import { createUserWithAccount, linkAccount, updateAccount } from './accounts'
 
 describe('memory adapter', () => {
   let adapter: Adapter
+  unlinkTests(
+    () => adapter,
+    () => ({ ...adapter }),
+  )
+  signInTests(
+    () => adapter,
+    () => ({ ...adapter }),
+  )
+  sessionRevocationTests(() => adapter)
 
   beforeEach(() => {
     adapter = MemoryAdapter()
+  })
+
+  it('does not create a user when its first account already belongs to another user', async () => {
+    const identity = { provider: 'github', providerAccountId: 'already-owned' }
+    const owner = await createUserWithAccount(adapter, { email: 'owner@example.com' }, identity)
+    await expect(
+      createUserWithAccount(adapter, { id: 'orphan', email: 'orphan@example.com' }, identity),
+    ).rejects.toThrow()
+    expect(await adapter.getUser('orphan')).toBeNull()
+    expect(await adapter.getUserByEmail('orphan@example.com')).toBeNull()
+    expect(await adapter.getUserByAccount(identity.provider, identity.providerAccountId)).toMatchObject({
+      id: owner.id,
+    })
+  })
+
+  it('stores emails trimmed and lowercased and finds them the same way', async () => {
+    const user = await adapter.createUser({ email: ' Ada@Example.COM ' })
+    expect(user.email).toBe('ada@example.com')
+    expect(await adapter.getUserByEmail('ADA@example.com ')).toEqual(user)
+    await expect(adapter.createUser({ email: 'ada@EXAMPLE.com' })).rejects.toThrow('already exists')
+    const updated = await adapter.updateUser({ id: user.id, email: ' Grace@Example.COM' })
+    expect(updated.email).toBe('grace@example.com')
+    expect(await adapter.getUserByEmail('grace@example.com')).toEqual(updated)
+    expect(await adapter.getUserByEmail('ada@example.com')).toBeNull()
+    const created = await createUserWithAccount(
+      adapter,
+      { email: ' Linus@Example.COM ' },
+      { provider: 'github', providerAccountId: 'linus' },
+    )
+    expect(created.email).toBe('linus@example.com')
   })
 
   it('createUser: should create a new user with all fields', async () => {
@@ -63,7 +106,7 @@ describe('memory adapter', () => {
 
   it('getUserByAccount: should retrieve a user by account', async () => {
     const createdUser = await adapter.createUser({ email: 'getbyaccount@example.com' })
-    await adapter.linkAccount({
+    await linkAccount(adapter, {
       userId: createdUser.id,
       provider: 'test-provider',
       providerAccountId: 'test-provider-id',
@@ -107,15 +150,17 @@ describe('memory adapter', () => {
   })
 
   it('updateUser: should throw error for non-existent user', async () => {
-    await expect(adapter.updateUser({
-      id: 'non-existent',
-      name: 'Test',
-    })).rejects.toThrow('User not found')
+    await expect(
+      adapter.updateUser({
+        id: 'non-existent',
+        name: 'Test',
+      }),
+    ).rejects.toThrow('User not found')
   })
 
   it('linkAccount: should link an account to a user', async () => {
     const user = await adapter.createUser({ email: 'link@example.com' })
-    await adapter.linkAccount({
+    await linkAccount(adapter, {
       userId: user.id,
       provider: 'test-provider',
       providerAccountId: 'test-provider-id',
@@ -126,7 +171,7 @@ describe('memory adapter', () => {
 
   it('linkAccount: should store account data correctly', async () => {
     const user = await adapter.createUser({ email: 'link-data@example.com' })
-    await adapter.linkAccount({
+    await linkAccount(adapter, {
       userId: user.id,
       provider: 'github',
       providerAccountId: 'gh123',
@@ -136,7 +181,6 @@ describe('memory adapter', () => {
       idToken: 'id-token',
       tokenType: 'Bearer',
       scope: 'read:user',
-      sessionState: 'state123',
     })
 
     const accounts = await adapter.getAccounts(user.id)
@@ -150,14 +194,13 @@ describe('memory adapter', () => {
     expect(account.idToken).toBe('id-token')
     expect(account.tokenType).toBe('Bearer')
     expect(account.scope).toBe('read:user')
-    expect(account.sessionState).toBe('state123')
   })
 
   it('updateAccount: should update token fields for an account', async () => {
     const user = await adapter.createUser({ email: 'tokens@example.com' })
-    await adapter.linkAccount({ userId: user.id, provider: 'github', providerAccountId: 'gh1' })
+    await linkAccount(adapter, { userId: user.id, provider: 'github', providerAccountId: 'gh1' })
 
-    await adapter.updateAccount!({
+    await updateAccount(adapter, {
       userId: user.id,
       provider: 'github',
       providerAccountId: 'gh1',
@@ -170,7 +213,7 @@ describe('memory adapter', () => {
     })
 
     const accounts = await adapter.getAccounts(user.id)
-    const acc = accounts.find(a => a.provider === 'github' && a.providerAccountId === 'gh1')!
+    const acc = accounts.find((a) => a.provider === 'github' && a.providerAccountId === 'gh1')!
     expect(acc.accessToken).toBe('new-access')
     expect(acc.refreshToken).toBe('new-refresh')
     expect(acc.expiresAt).toBe(123456)
@@ -183,18 +226,19 @@ describe('memory adapter', () => {
     const user1 = await adapter.createUser({ email: 'user1@example.com' })
     const user2 = await adapter.createUser({ email: 'user2@example.com' })
 
-    await adapter.linkAccount({ userId: user1.id, provider: 'github', providerAccountId: 'gh1' })
+    await linkAccount(adapter, { userId: user1.id, provider: 'github', providerAccountId: 'gh1' })
 
-    // Try to update from user2's perspective
-    await adapter.updateAccount!({
-      userId: user2.id,
-      provider: 'github',
-      providerAccountId: 'gh1',
-      accessToken: 'should-not-update',
-    })
+    await expect(
+      updateAccount(adapter, {
+        userId: user2.id,
+        provider: 'github',
+        providerAccountId: 'gh1',
+        accessToken: 'should-not-update',
+      }),
+    ).rejects.toThrow('Could not write')
 
     const accounts = await adapter.getAccounts(user1.id)
-    const acc = accounts.find(a => a.provider === 'github' && a.providerAccountId === 'gh1')!
+    const acc = accounts.find((a) => a.provider === 'github' && a.providerAccountId === 'gh1')!
     expect(acc.accessToken).toBeUndefined()
   })
 
@@ -214,8 +258,8 @@ describe('memory adapter', () => {
 
   it('deleteUser: should remove associated accounts', async () => {
     const user = await adapter.createUser({ email: 'delete-accounts@example.com' })
-    await adapter.linkAccount({ userId: user.id, provider: 'github', providerAccountId: 'gh1' })
-    await adapter.linkAccount({ userId: user.id, provider: 'google', providerAccountId: 'gg1' })
+    await linkAccount(adapter, { userId: user.id, provider: 'github', providerAccountId: 'gh1' })
+    await linkAccount(adapter, { userId: user.id, provider: 'google', providerAccountId: 'gg1' })
 
     let accounts = await adapter.getAccounts(user.id)
     expect(accounts).toHaveLength(2)
@@ -231,14 +275,16 @@ describe('memory adapter', () => {
 
   it('getAccounts: should return all accounts for a user', async () => {
     const user = await adapter.createUser({ email: 'accounts@example.com' })
-    await adapter.linkAccount({ userId: user.id, provider: 'github', providerAccountId: 'gh1' })
-    await adapter.linkAccount({ userId: user.id, provider: 'google', providerAccountId: 'gg1' })
+    await linkAccount(adapter, { userId: user.id, provider: 'github', providerAccountId: 'gh1' })
+    await linkAccount(adapter, { userId: user.id, provider: 'google', providerAccountId: 'gg1' })
     const accounts = await adapter.getAccounts(user.id)
     expect(accounts).toHaveLength(2)
-    expect(accounts).toEqual(expect.arrayContaining([
-      expect.objectContaining({ provider: 'github', providerAccountId: 'gh1' }),
-      expect.objectContaining({ provider: 'google', providerAccountId: 'gg1' }),
-    ]))
+    expect(accounts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ provider: 'github', providerAccountId: 'gh1' }),
+        expect.objectContaining({ provider: 'google', providerAccountId: 'gg1' }),
+      ]),
+    )
   })
 
   it('getAccounts: should return an empty array for a user with no accounts', async () => {
@@ -254,17 +300,19 @@ describe('memory adapter', () => {
 
   it('getUserAndAccounts: should return user and their accounts', async () => {
     const user = await adapter.createUser({ email: 'userandaccounts@example.com' })
-    await adapter.linkAccount({ userId: user.id, provider: 'github', providerAccountId: 'gh1' })
-    await adapter.linkAccount({ userId: user.id, provider: 'google', providerAccountId: 'gg1' })
+    await linkAccount(adapter, { userId: user.id, provider: 'github', providerAccountId: 'gh1' })
+    await linkAccount(adapter, { userId: user.id, provider: 'google', providerAccountId: 'gg1' })
 
     const result = await adapter.getUserAndAccounts(user.id)
     expect(result).not.toBeNull()
     expect(result!.user).toEqual(user)
     expect(result!.accounts).toHaveLength(2)
-    expect(result!.accounts).toEqual(expect.arrayContaining([
-      expect.objectContaining({ provider: 'github', providerAccountId: 'gh1' }),
-      expect.objectContaining({ provider: 'google', providerAccountId: 'gg1' }),
-    ]))
+    expect(result!.accounts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ provider: 'github', providerAccountId: 'gh1' }),
+        expect.objectContaining({ provider: 'google', providerAccountId: 'gg1' }),
+      ]),
+    )
   })
 
   it('getUserAndAccounts: should return user and empty array for user with no accounts', async () => {
@@ -282,7 +330,7 @@ describe('memory adapter', () => {
 
   it('unlinkAccount: should unlink an account from a user', async () => {
     const user = await adapter.createUser({ email: 'unlink@example.com' })
-    await adapter.linkAccount({
+    await linkAccount(adapter, {
       userId: user.id,
       provider: 'github',
       providerAccountId: 'gh1',
@@ -290,10 +338,18 @@ describe('memory adapter', () => {
     let accounts = await adapter.getAccounts(user.id)
     expect(accounts).toHaveLength(1)
 
-    await adapter.unlinkAccount('github', 'gh1')
+    await linkAccount(adapter, { userId: user.id, provider: 'google', providerAccountId: 'gg1' })
+    expect(
+      await adapter.unlinkAccount({
+        userId: user.id,
+        provider: 'github',
+        providerAccountId: 'gh1',
+        loginProviders: ['github', 'google'],
+      }),
+    ).toBe('unlinked')
 
     accounts = await adapter.getAccounts(user.id)
-    expect(accounts).toHaveLength(0)
+    expect(accounts.map((account) => account.provider)).toEqual(['google'])
 
     const userByAccount = await adapter.getUserByAccount('github', 'gh1')
     expect(userByAccount).toBeNull()
@@ -301,10 +357,15 @@ describe('memory adapter', () => {
 
   it('unlinkAccount: should not affect other accounts for the same user', async () => {
     const user = await adapter.createUser({ email: 'unlink-multi@example.com' })
-    await adapter.linkAccount({ userId: user.id, provider: 'github', providerAccountId: 'gh1' })
-    await adapter.linkAccount({ userId: user.id, provider: 'google', providerAccountId: 'gg1' })
+    await linkAccount(adapter, { userId: user.id, provider: 'github', providerAccountId: 'gh1' })
+    await linkAccount(adapter, { userId: user.id, provider: 'google', providerAccountId: 'gg1' })
 
-    await adapter.unlinkAccount('github', 'gh1')
+    await adapter.unlinkAccount({
+      userId: user.id,
+      provider: 'github',
+      providerAccountId: 'gh1',
+      loginProviders: ['github', 'google'],
+    })
 
     const accounts = await adapter.getAccounts(user.id)
     expect(accounts).toHaveLength(1)
@@ -317,12 +378,14 @@ describe('memory adapter', () => {
   })
 
   it('unlinkAccount: unlinking a non-existent account should not throw', async () => {
-    await expect(adapter.unlinkAccount('noop', 'noop')).resolves.toBeUndefined()
+    await expect(
+      adapter.unlinkAccount({ userId: 'missing', provider: 'noop', providerAccountId: 'noop', loginProviders: [] }),
+    ).resolves.toBe('not_found')
   })
 
   it('unlinkAccount: should remove account data', async () => {
     const user = await adapter.createUser({ email: 'unlink-data@example.com' })
-    await adapter.linkAccount({
+    await linkAccount(adapter, {
       userId: user.id,
       provider: 'github',
       providerAccountId: 'gh1',
@@ -333,18 +396,24 @@ describe('memory adapter', () => {
     expect(accounts).toHaveLength(1)
     expect(accounts[0]!.accessToken).toBe('token')
 
-    await adapter.unlinkAccount('github', 'gh1')
+    await linkAccount(adapter, { userId: user.id, provider: 'google', providerAccountId: 'gg1' })
+    await adapter.unlinkAccount({
+      userId: user.id,
+      provider: 'github',
+      providerAccountId: 'gh1',
+      loginProviders: ['github', 'google'],
+    })
 
     accounts = await adapter.getAccounts(user.id)
-    expect(accounts).toHaveLength(0)
+    expect(accounts).toEqual([expect.not.objectContaining({ accessToken: 'token' })])
   })
 
   it('should handle multiple users with separate data', async () => {
     const user1 = await adapter.createUser({ email: 'user1@example.com' })
     const user2 = await adapter.createUser({ email: 'user2@example.com' })
 
-    await adapter.linkAccount({ userId: user1.id, provider: 'github', providerAccountId: 'gh1' })
-    await adapter.linkAccount({ userId: user2.id, provider: 'github', providerAccountId: 'gh2' })
+    await linkAccount(adapter, { userId: user1.id, provider: 'github', providerAccountId: 'gh1' })
+    await linkAccount(adapter, { userId: user2.id, provider: 'github', providerAccountId: 'gh2' })
 
     const accounts1 = await adapter.getAccounts(user1.id)
     const accounts2 = await adapter.getAccounts(user2.id)
@@ -370,7 +439,7 @@ describe('memory adapter', () => {
   })
 })
 
-declare module '../../src/core' {
+declare module '../../src' {
   interface User {
     nickname?: string | null
   }

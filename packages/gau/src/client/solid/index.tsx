@@ -1,149 +1,167 @@
-import type { Accessor, ParentProps, Resource } from 'solid-js'
-import type { GauSession, ProviderIds } from '../../core'
-import type { ClientAuthControls } from '../shared/clientAuth'
-import {
-  createContext,
-  createEffect,
-  createMemo,
-  createSignal,
-  onCleanup,
-  onMount,
-  untrack,
-  useContext,
-} from 'solid-js'
-import { isServer } from 'solid-js/web'
-import { isTauri } from '../../runtimes/tauri'
-import { createClientAuth, createEmptyClientSession } from '../shared/clientAuth'
-import { installSolidStartFetchBridge } from '../shared/solidStartFetchBridge'
+import type { JSX } from '@solidjs/web'
+import type { Accessor } from 'solid-js'
+import type { ClientSessionOf } from '../../core/types'
+import type { ClientAuthControls, FrameworkPluginOptions } from '../shared/clientAuth'
+import type { ClientPluginMap, ClientPluginsOf, PluginActionsOf, PluginsRequirement, PluginStateOf } from '../shared/plugins'
+import type { AuthClientOptions } from '../vanilla'
+import { createContext, createEffect, createMemo, createSignal, untrack, useContext } from 'solid-js'
+import { checkFrameworkPluginKey, createClientAuth } from '../shared/clientAuth'
 import { createAuthClient } from '../vanilla'
-import type { AuthClient } from '../vanilla'
+import { onClientReady } from './onClientReady'
 
-interface AuthContextValue<TAuth = unknown> extends ClientAuthControls<TAuth> {
-  session: Accessor<GauSession<ProviderIds<TAuth>>>
+export { type ErrorCode, ErrorCodes, GauClientError } from '../shared/errors'
+
+type AuthContextValue<TAuth = unknown, TPlugins extends ClientPluginMap = ClientPluginsOf<TAuth>> = ClientAuthControls<TAuth> & {
+  session: Accessor<ClientSessionOf<TAuth>>
   isLoading: Accessor<boolean>
   sessionError: Accessor<unknown | null>
-}
+} & {
+  readonly [K in keyof PluginStateOf<TPlugins>]: Accessor<PluginStateOf<TPlugins>[K]>
+} & PluginActionsOf<TPlugins>
 
-const AuthContext = createContext<any>()
+const AuthContext = createContext<object | null>(null)
 
-interface AuthProviderProps<TAuth = unknown> extends ParentProps {
-  client?: AuthClient<TAuth>
+type SessionValue<TAuth = unknown> = ClientSessionOf<TAuth>
+type SessionInput<TAuth = unknown> = SessionValue<TAuth> | Accessor<SessionValue<TAuth>>
+
+type AuthProviderProps<TAuth, TPlugins extends ClientPluginMap> = FrameworkPluginOptions<TAuth, TPlugins> & {
   auth?: TAuth
   baseUrl?: string
   scheme?: string
+  strategy?: AuthClientOptions['strategy']
+  tokenStore?: AuthClientOptions['tokenStore']
+  /** Exact origins, besides the auth base URL's, that `fetch` may send the session token to. */
+  fetchOrigins?: string[]
   redirectTo?: string
+  children?: JSX.Element
   /**
-   * Optional session accessor from `createAsync()` for SSR support.
-   * When provided, the session is fetched server-side and serialized into HTML.
+   * Optional session value or server-function-backed accessor for cookie-mode SSR hydration.
+   * It remains the initial source until an explicit client refresh or mutation
+   * supplies a client-owned session. Token clients restore their session on mount.
    *
    * @example
    * ```tsx
-   * const session = createAsync(() => getSession())
-   * <AuthProvider session={session}>
+   * const [session] = createSignal(() => getSession(), { deferStream: true })
+   * <Loading>
+   *   <AuthProvider session={session}>
+   *     {props.children}
+   *   </AuthProvider>
+   * </Loading>
    * ```
    */
-  session?: Accessor<GauSession<ProviderIds<TAuth>> | undefined> | Resource<GauSession<ProviderIds<TAuth>>>
+  session?: SessionInput<TAuth>
 }
 
-export function AuthProvider<const TAuth = unknown>(props: AuthProviderProps<TAuth>) {
-  const scheme = untrack(() => props.scheme ?? 'gau')
+export function AuthProvider<const TAuth = unknown, const TPlugins extends ClientPluginMap = ClientPluginsOf<TAuth>>(
+  props: AuthProviderProps<TAuth, TPlugins>,
+): JSX.Element {
+  const scheme = untrack(() => props.scheme)
   const baseUrl = untrack(() => props.baseUrl ?? '/api/auth')
-
-  if (!isServer && isTauri()) installSolidStartFetchBridge()
 
   const client =
     untrack(() => props.client) ??
-    createAuthClient<TAuth>({
+    createAuthClient<TAuth, TPlugins>({
       baseUrl,
       scheme,
-    })
+      strategy: untrack(() => props.strategy),
+      tokenStore: untrack(() => props.tokenStore),
+      fetchOrigins: untrack(() => props.fetchOrigins),
+      plugins: untrack(() => props.plugins),
+    } as AuthClientOptions<TAuth, TPlugins> & PluginsRequirement<TPlugins>)
 
-  // Check if we're in SSR mode (session prop provided)
-  const hasExternalSession = () => props.session !== undefined
+  const hasExternalSession = () => client.strategy === 'cookie' && props.session !== undefined
 
-  // For CSR-only mode: signal to trigger client-side refetch after hydration
+  const getExternalSession = (): SessionValue<TAuth> => {
+    const external = props.session!
+    return typeof external === 'function' ? external() : external
+  }
+
   const [mounted, setMounted] = createSignal(false)
   const [isRefreshing, setIsRefreshing] = createSignal(false)
   const [isReady, setIsReady] = createSignal(false)
   const [sessionError, setSessionError] = createSignal<unknown | null>(client.sessionError)
+  const [clientOverride, setClientOverride] = createSignal<SessionValue<TAuth> | null>(null)
+  const [clientSession, setClientSession] = createSignal<SessionValue<TAuth> | null>(null)
+  const [pluginState, setPluginState] = createSignal<Readonly<Record<string, unknown>>>(client.pluginState)
+  createEffect(
+    () => (hasExternalSession() ? getExternalSession() : undefined),
+    (next) => {
+      if (next) {
+        client.setSession(next)
+        setClientOverride(client.session === next ? null : client.session)
+      }
+    },
+  )
 
-  // For SSR mode: track refreshed session after client-side mutations
-  const [clientOverride, setClientOverride] = createSignal<GauSession<ProviderIds<TAuth>> | null>(null)
-  const [clientSession, setClientSession] = createSignal<GauSession<ProviderIds<TAuth>> | null>(null)
-  createEffect(() => {
-    const next = props.session?.()
-    if (next) {
-      untrack(() => client.setSession(next))
-      setClientOverride(null)
-    }
-  })
-
-  const setResolvedSession = (next: GauSession<ProviderIds<TAuth>>) => {
+  const setResolvedSession = (next: SessionValue<TAuth>) => {
     if (hasExternalSession()) setClientOverride(next)
     else setClientSession(next)
   }
 
-  // Combined session accessor
-  const session = createMemo<GauSession<ProviderIds<TAuth>>>(() => {
-    // If we have a client override from a mutation, use it
+  const session = createMemo<SessionValue<TAuth>>(() => {
     const override = clientOverride()
     if (override !== null) return override
 
-    // SSR mode: use external session
     if (hasExternalSession()) {
-      const ext = props.session!()
-      return clientOverride() ?? ext ?? createEmptyClientSession()
+      const ext = getExternalSession()
+      return ext
     }
 
-    // CSR mode: use client-managed session state
-    return clientSession() ?? client.session ?? createEmptyClientSession()
+    return clientSession() ?? client.session
   })
 
   const isLoading = createMemo(() => {
-    if (hasExternalSession()) {
-      // For Resource type from createAsync
-      const s = props.session as Resource<GauSession<ProviderIds<TAuth>>> | undefined
-      return s?.loading ?? false
-    }
+    if (hasExternalSession()) return false
     return !mounted() || !isReady() || (clientSession() === null && isRefreshing())
   })
 
-  const auth = createClientAuth<TAuth>({
+  const auth = createClientAuth<TAuth, TPlugins>({
     client,
-    refreshOnMount: !untrack(hasExternalSession) && !client.sessionLoaded,
     redirectTo: untrack(() => props.redirectTo),
+    refreshOnMount: !untrack(hasExternalSession) && !client.sessionLoaded,
     setSession: setResolvedSession,
+    setPluginState: next => setPluginState(() => next),
     onReady: () => {
       setIsReady(true)
     },
-    onRefreshing: (refreshing) => {
-      setIsRefreshing(refreshing)
-    },
+    onRefreshing: setIsRefreshing,
     onSessionError: (error) => setSessionError(() => error),
   })
 
-  onMount(() => {
-    // For CSR-only mode: trigger the resource to fetch
-    // Use untrack to avoid reactivity warning - props.session won't change after mount
+  const contextValue = {
+    session,
+    isLoading,
+    sessionError,
+  }
+  for (const key of Object.keys(client.pluginActions)) checkFrameworkPluginKey(contextValue, key)
+  Object.assign(contextValue, auth.controls)
+  for (const key of Object.keys(client.pluginState)) {
+    checkFrameworkPluginKey(contextValue, key)
+    Object.defineProperty(contextValue, key, {
+      enumerable: true,
+      value: () => pluginState()[key],
+    })
+  }
+
+  const provider = <AuthContext value={contextValue}>{props.children}</AuthContext>
+
+  onClientReady(() => {
     if (!untrack(hasExternalSession)) {
       setMounted(true)
       setClientSession(client.session)
     }
 
-    onCleanup(auth.mount())
+    return auth.mount()
   })
 
-  return (
-    <AuthContext.Provider value={{ session, isLoading, sessionError, ...auth.controls }}>
-      {props.children}
-    </AuthContext.Provider>
-  )
+  return provider
 }
 
-export function useAuth<const TAuth = unknown>(): AuthContextValue<TAuth> {
-  const context = useContext(AuthContext)
-  if (!context) throw new Error('useAuth must be used within an AuthProvider')
-  return context as AuthContextValue<TAuth>
+export function useAuth<const TAuth = unknown, const TPlugins extends ClientPluginMap = ClientPluginsOf<TAuth>>(): AuthContextValue<TAuth, TPlugins> {
+  const auth = useContext(AuthContext)
+  if (auth === null) throw new Error('useAuth must be used within an AuthProvider')
+  return auth as AuthContextValue<TAuth, TPlugins>
 }
 
-export { Protected } from './Protected'
+export { configureServerFunctions } from './serverFunctions'
+export type { ServerFunctionsOptions } from './serverFunctions'

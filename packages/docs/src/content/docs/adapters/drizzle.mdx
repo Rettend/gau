@@ -3,48 +3,48 @@ title: Drizzle
 description: How to set up the Drizzle adapter for gau.
 ---
 
-import { Steps, Tabs, TabItem } from '@astrojs/starlight/components'
+import { Steps, Tabs, TabItem } from '@/components'
 
-`gau` supports Drizzle ORM 1.0, starting with `1.0.0-rc.4`, for SQLite and PostgreSQL. Drizzle 0.x is no longer supported. This guide uses Turso for SQLite; Cloudflare D1 uses the same schema with a different client.
+The Drizzle adapter stores gau's data with [Drizzle ORM](https://orm.drizzle.team/) 1.0, from `1.0.0-rc.4`, in SQLite or PostgreSQL. Drizzle 0.x isn't supported. This guide uses Turso for SQLite. Cloudflare D1 uses the same schema with a different client.
 
-Some providers also need [verification storage](#verification-storage).
+If your database was created with gau 1.x, keep its tables and follow [Migrating to 2.0](/guides/migrating-to-2/#database) instead of the schema step.
 
 <br />
 
 <Steps>
-1. ##### Install Dependencies
+1. ##### Install dependencies
 
     <Tabs syncKey="db">
       <TabItem label="SQLite">
         <Tabs syncKey="pkg">
           <TabItem label="npm">
             ```sh
-            npm i drizzle-orm@1.0.0-rc.4 @libsql/client
-            npm i -D drizzle-kit@1.0.0-rc.4
+            npm i drizzle-orm@1.0.0-rc.6 @libsql/client
+            npm i -D drizzle-kit@1.0.0-rc.6
             ```
           </TabItem>
           <TabItem label="pnpm">
             ```sh
-            pnpm add drizzle-orm@1.0.0-rc.4 @libsql/client
-            pnpm add -D drizzle-kit@1.0.0-rc.4
+            pnpm add drizzle-orm@1.0.0-rc.6 @libsql/client
+            pnpm add -D drizzle-kit@1.0.0-rc.6
             ```
           </TabItem>
           <TabItem label="yarn">
             ```sh
-            yarn add drizzle-orm@1.0.0-rc.4 @libsql/client
-            yarn add -D drizzle-kit@1.0.0-rc.4
+            yarn add drizzle-orm@1.0.0-rc.6 @libsql/client
+            yarn add -D drizzle-kit@1.0.0-rc.6
             ```
           </TabItem>
           <TabItem label="bun">
             ```sh
-            bun add drizzle-orm@1.0.0-rc.4 @libsql/client
-            bun add -D drizzle-kit@1.0.0-rc.4
+            bun add drizzle-orm@1.0.0-rc.6 @libsql/client
+            bun add -D drizzle-kit@1.0.0-rc.6
             ```
           </TabItem>
           <TabItem label="ni">
             ```sh
-            ni drizzle-orm@1.0.0-rc.4 @libsql/client
-            ni -D drizzle-kit@1.0.0-rc.4
+            ni drizzle-orm@1.0.0-rc.6 @libsql/client
+            ni -D drizzle-kit@1.0.0-rc.6
             ```
           </TabItem>
         </Tabs>
@@ -53,162 +53,94 @@ Some providers also need [verification storage](#verification-storage).
         <Tabs syncKey="pkg">
           <TabItem label="npm">
             ```sh
-            npm i drizzle-orm@1.0.0-rc.4 pg
-            npm i -D drizzle-kit@1.0.0-rc.4
+            npm i drizzle-orm@1.0.0-rc.6 pg
+            npm i -D drizzle-kit@1.0.0-rc.6
             ```
           </TabItem>
           <TabItem label="pnpm">
             ```sh
-            pnpm add drizzle-orm@1.0.0-rc.4 pg
-            pnpm add -D drizzle-kit@1.0.0-rc.4
+            pnpm add drizzle-orm@1.0.0-rc.6 pg
+            pnpm add -D drizzle-kit@1.0.0-rc.6
             ```
           </TabItem>
           <TabItem label="yarn">
             ```sh
-            yarn add drizzle-orm@1.0.0-rc.4 pg
-            yarn add -D drizzle-kit@1.0.0-rc.4
+            yarn add drizzle-orm@1.0.0-rc.6 pg
+            yarn add -D drizzle-kit@1.0.0-rc.6
             ```
           </TabItem>
           <TabItem label="bun">
             ```sh
-            bun add drizzle-orm@1.0.0-rc.4 pg
-            bun add -D drizzle-kit@1.0.0-rc.4
+            bun add drizzle-orm@1.0.0-rc.6 pg
+            bun add -D drizzle-kit@1.0.0-rc.6
             ```
           </TabItem>
           <TabItem label="ni">
             ```sh
-            ni drizzle-orm@1.0.0-rc.4 pg
-            ni -D drizzle-kit@1.0.0-rc.4
+            ni drizzle-orm@1.0.0-rc.6 pg
+            ni -D drizzle-kit@1.0.0-rc.6
             ```
           </TabItem>
         </Tabs>
       </TabItem>
     </Tabs>
 
-2. ##### Define the Database Schema
+2. ##### Define the schema
 
-   Define the user and account fields shown below. `sessionState` and the account's `createdAt` are optional. You can add application columns and an optional text `role` column to the user table. Table names are up to you; keep the TypeScript field names shown here.
-
-   `snakeCase.table()` maps fields such as `emailVerified` to SQL columns such as `email_verified`. User IDs and account identifiers must be non-null strings. User timestamps must use columns that accept JavaScript `Date` values.
+    `gauSchema()` defines the three tables gau needs. Import it for your database:
 
     <Tabs syncKey="db">
       <TabItem label="SQLite">
-        ```ts title="schema.ts"
-        import { integer, primaryKey, snakeCase, text } from 'drizzle-orm/sqlite-core'
+        ```ts title="src/server/db/schema.ts"
+        import { gauSchema } from '@rttnd/gau/adapters/drizzle/sqlite'
 
-        export const Users = snakeCase.table('users', {
-          id: text().primaryKey().$defaultFn(() => crypto.randomUUID()),
-          name: text(),
-          email: text().unique(),
-          emailVerified: integer({ mode: 'boolean' }),
-          image: text(),
-          createdAt: integer({ mode: 'timestamp' }).$defaultFn(() => new Date()),
-          updatedAt: integer({ mode: 'timestamp' }).$defaultFn(() => new Date()),
-        })
-
-        export type SelectUser = typeof Users.$inferSelect
-        export type InsertUser = typeof Users.$inferInsert
-
-        export const Accounts = snakeCase.table(
-          'accounts',
-          {
-            userId: text()
-              .notNull()
-              .references(() => Users.id, { onDelete: 'cascade' }),
-            type: text().notNull(),
-            provider: text().notNull(),
-            providerAccountId: text().notNull(),
-            refreshToken: text(),
-            accessToken: text(),
-            expiresAt: integer(),
-            tokenType: text(),
-            scope: text(),
-            idToken: text(),
-            sessionState: text(),
-            createdAt: integer({ mode: 'timestamp' }).$defaultFn(() => new Date()),
-          },
-          account => [
-            primaryKey({
-              columns: [account.provider, account.providerAccountId],
-            }),
-          ],
-        )
-
-        export type SelectAccount = typeof Accounts.$inferSelect
-        export type InsertAccount = typeof Accounts.$inferInsert
+        export const { users, accounts, verification } = gauSchema()
         ```
       </TabItem>
       <TabItem label="PostgreSQL">
-        ```ts title="schema.ts"
-        import { boolean, integer, primaryKey, snakeCase, text, timestamp } from 'drizzle-orm/pg-core'
+        ```ts title="src/server/db/schema.ts"
+        import { gauSchema } from '@rttnd/gau/adapters/drizzle/pg'
 
-        export const Users = snakeCase.table('users', {
-          id: text().primaryKey(),
-          name: text(),
-          email: text().unique(),
-          emailVerified: boolean(),
-          image: text(),
-          createdAt: timestamp().defaultNow(),
-          updatedAt: timestamp().defaultNow(),
-        })
-
-        export type SelectUser = typeof Users.$inferSelect
-        export type InsertUser = typeof Users.$inferInsert
-
-        export const Accounts = snakeCase.table(
-          'accounts',
-          {
-            userId: text().notNull().references(() => Users.id, { onDelete: 'cascade' }),
-            type: text().notNull(),
-            provider: text().notNull(),
-            providerAccountId: text().notNull(),
-            refreshToken: text(),
-            accessToken: text(),
-            expiresAt: integer(),
-            tokenType: text(),
-            scope: text(),
-            idToken: text(),
-            sessionState: text(),
-            createdAt: timestamp().defaultNow(),
-          },
-          account => [
-            primaryKey({
-              columns: [account.provider, account.providerAccountId],
-            }),
-          ],
-        )
-
-        export type SelectAccount = typeof Accounts.$inferSelect
-        export type InsertAccount = typeof Accounts.$inferInsert
+        export const { users, accounts, verification } = gauSchema()
         ```
       </TabItem>
     </Tabs>
 
-3. ##### Configure DrizzleKit
+    You can also generate this file. The command refuses to overwrite an existing file, and prints the schema instead when you leave out `--out`:
 
-   Configure the schema path and database credentials for migrations.
+    ```sh
+    bunx gau schema --dialect sqlite --out src/server/db/schema.ts
+    ```
+
+    Use `--dialect pg` for PostgreSQL. See [the tables](#the-tables) for what each table contains, and [Change the schema](#change-the-schema) to rename tables or add columns.
+
+3. ##### Apply the schema
+
+    Point Drizzle Kit at the schema and your database:
 
     <Tabs syncKey="db">
       <TabItem label="SQLite">
         ```ts title="drizzle.config.ts"
+        import process from 'node:process'
         import { defineConfig } from 'drizzle-kit'
 
         export default defineConfig({
-          schema: './schema.ts',
+          schema: './src/server/db/schema.ts',
           dialect: 'turso',
           dbCredentials: {
-            authToken: process.env.TURSO_AUTH_TOKEN!,
             url: process.env.TURSO_DB_URL!,
+            authToken: process.env.TURSO_AUTH_TOKEN!,
           },
         })
         ```
       </TabItem>
       <TabItem label="PostgreSQL">
         ```ts title="drizzle.config.ts"
+        import process from 'node:process'
         import { defineConfig } from 'drizzle-kit'
 
         export default defineConfig({
-          schema: './schema.ts',
+          schema: './src/server/db/schema.ts',
           dialect: 'postgresql',
           dbCredentials: {
             url: process.env.DATABASE_URL!,
@@ -218,15 +150,14 @@ Some providers also need [verification storage](#verification-storage).
       </TabItem>
     </Tabs>
 
-    Now you can run `npx drizzle-kit push` to apply your schema to the database.
+    Then create the tables, for example with `bunx drizzle-kit push`, or with `drizzle-kit generate` and `drizzle-kit migrate` if you keep migration files. Review the SQL before applying it to a database that already has data.
 
-4. ##### Set up the Database Client
-
-   Initialize the Drizzle client with your database connection.
+4. ##### Create the database client
 
     <Tabs syncKey="db">
       <TabItem label="SQLite">
-        ```ts title="db.ts"
+        ```ts title="src/server/db/index.ts"
+        import process from 'node:process'
         import { createClient } from '@libsql/client'
         import { drizzle } from 'drizzle-orm/libsql'
 
@@ -240,7 +171,7 @@ Some providers also need [verification storage](#verification-storage).
 
         For Cloudflare D1, create the client from your Worker binding instead:
 
-        ```ts title="db.ts"
+        ```ts title="src/server/db/index.ts"
         import { env } from 'cloudflare:workers'
         import { drizzle } from 'drizzle-orm/d1'
 
@@ -248,7 +179,8 @@ Some providers also need [verification storage](#verification-storage).
         ```
       </TabItem>
       <TabItem label="PostgreSQL">
-        ```ts title="db.ts"
+        ```ts title="src/server/db/index.ts"
+        import process from 'node:process'
         import { drizzle } from 'drizzle-orm/node-postgres'
         import { Pool } from 'pg'
 
@@ -261,85 +193,122 @@ Some providers also need [verification storage](#verification-storage).
       </TabItem>
     </Tabs>
 
-5. ##### Integrate with `createAuth`
+5. ##### Pass the tables to the adapter
 
-   Finally, pass the Drizzle client and schema tables to the `DrizzleAdapter` in your `createAuth` configuration.
+    `DrizzleAdapter` takes the database client and the three tables:
 
-    ```ts title="auth.ts"
+    ```ts title="src/server/auth.ts"
+    import process from 'node:process'
+    import { createAuth } from '@rttnd/gau'
     import { DrizzleAdapter } from '@rttnd/gau/adapters/drizzle'
-    import { createAuth } from '@rttnd/gau/core'
     import { GitHub } from '@rttnd/gau/oauth'
     import { db } from './db'
-    import { Accounts, Users } from './schema'
+    import { accounts, users, verification } from './db/schema'
 
     export const auth = createAuth({
-      adapter: DrizzleAdapter(db, Users, Accounts),
+      adapter: DrizzleAdapter(db, { users, accounts, verification }),
       providers: [
         GitHub({
-          clientId: process.env.GITHUB_CLIENT_ID!,
-          clientSecret: process.env.GITHUB_CLIENT_SECRET!,
+          clientId: process.env.AUTH_GITHUB_ID!,
+          clientSecret: process.env.AUTH_GITHUB_SECRET!,
         }),
       ],
-      jwt: {
-        secret: process.env.AUTH_SECRET!,
-      },
+      jwt: { secret: process.env.AUTH_SECRET! },
     })
 
     export type Auth = typeof auth
     ```
 
+    The adapter detects SQLite or PostgreSQL from the client. It throws for any other database.
+
 </Steps>
 
-### Verification storage
+## The tables
 
-Email and ChatGPT web sign-in require `Adapter.verification` to store short-lived records. With Drizzle, add this table to your schema, apply the migration, and pass it as the fourth argument to `DrizzleAdapter`.
+`gauSchema()` returns three tables. Their SQL column names are in snake case, such as `email_verified`.
 
-<Tabs syncKey="db">
-  <TabItem label="SQLite">
-    ```ts title="schema.ts"
-    import { index, integer, snakeCase, text } from 'drizzle-orm/sqlite-core'
+**Users**, named `auth_users` by default:
 
-    export const Verification = snakeCase.table('verification', {
-      id: text().primaryKey(),
-      value: text().notNull(),
-      expiresAt: integer().notNull(),
-      version: integer().notNull(),
-    }, table => [index('verification_expiry').on(table.expiresAt)])
-    ```
-  </TabItem>
-  <TabItem label="PostgreSQL">
-    ```ts title="schema.ts"
-    import { bigint, index, integer, snakeCase, text } from 'drizzle-orm/pg-core'
+- `id`: the primary key. In SQLite it is `text`. In PostgreSQL it is `uuid`, so every user ID must be a UUID. gau generates one with `crypto.randomUUID()` unless you set [`generateUserId`](/guides/configuration/#generateuserid).
+- `name`, `email`, `image`: text. A unique index on the lowercased, trimmed email keeps two users from having the same address. The adapter stores emails lowercased and trimmed.
+- `emailVerified`: boolean.
+- `role`: text, used by the [roles plugin](/guides/role-based-access-control/).
+- `sessionVersion`: a non-null integer that defaults to `0`. It makes [session revocation](#session-revocation) work.
+- `createdAt`, `updatedAt`: non-null timestamps that the adapter sets.
 
-    export const Verification = snakeCase.table('verification', {
-      id: text().primaryKey(),
-      value: text().notNull(),
-      expiresAt: bigint({ mode: 'number' }).notNull(),
-      version: integer().notNull(),
-    }, table => [index('verification_expiry').on(table.expiresAt)])
-    ```
-  </TabItem>
-</Tabs>
+**Accounts**, named `auth_accounts` by default. Each row is a provider account linked to a user:
 
-`expiresAt` stores Unix milliseconds, not a `Date`.
+- `userId`: the user, with a cascading foreign key. In PostgreSQL it is `uuid`.
+- `provider`, `providerAccountId`: together the primary key.
+- `type`, `accessToken`, `refreshToken`, `idToken`, `tokenType`, `scope`: text.
+- `expiresAt`: when the access token expires, in Unix seconds.
 
-```ts title="auth.ts"
-import { DrizzleAdapter } from '@rttnd/gau/adapters/drizzle'
-import { db } from './db'
-import { Accounts, Users, Verification } from './schema'
+A unique index on `userId` and `provider` lets each user have one account per provider. A link that would break it or the primary key fails with `ACCOUNT_ALREADY_LINKED`.
 
-const adapter = DrizzleAdapter(db, Users, Accounts, Verification)
+**Verification**, named `verification` by default, holds [verification storage](#verification-storage) records: `id`, `value`, `expiresAt` in Unix milliseconds, and `version`. It has an index on `expiresAt`.
+
+In PostgreSQL, both `expiresAt` columns are `bigint`.
+
+## Change the schema
+
+### Rename the tables
+
+Pass `tableNames` with the names you want to change:
+
+```ts
+export const { users, accounts, verification } = gauSchema({
+  tableNames: { users: 'users', accounts: 'accounts' },
+})
 ```
 
-`MemoryAdapter()` includes verification storage for tests and local development. Use shared, persistent storage when running more than one server. Custom adapters must implement `Adapter.verification` with a `set` operation that compares the version and writes the record atomically.
+### Add your own columns
+
+Pass `userColumns`, a function that returns extra columns for the users table:
+
+```ts title="src/server/db/schema.ts"
+import { gauSchema } from '@rttnd/gau/adapters/drizzle/sqlite'
+import { text } from 'drizzle-orm/sqlite-core'
+
+export const { users, accounts, verification } = gauSchema({
+  userColumns: () => ({ nickname: text() }),
+})
+```
+
+Each extra column must be nullable, have a default, or be set every time a user is created, for example in an [`onCreateUser` hook](/guides/hooks/). You can't redefine gau's own columns. To use the new fields in TypeScript, see [Adding columns to users](/adapters/#adding-columns-to-users).
+
+## Verification storage
+
+gau keeps short-lived records in verification storage:
+
+- Codes, links and sending limits for [email sign-in](/providers/email/)
+- The one-time code that ends a [token sign-in](/guides/session-management/#token-sessions) in browsers, Tauri and native apps
+- The one-time link for [linking an account with a bearer token](/guides/account-linking/#linking-from-a-native-or-bearer-token-app)
+
+`gauSchema()` includes the verification table, and `DrizzleAdapter` requires it. `MemoryAdapter()` keeps these records in memory, which is enough for tests and local development. When you run more than one server process, use a database they all share.
+
+## Session revocation
+
+`auth.revokeSessions(userId)` ends every session of a user, and so does `POST /signout?everywhere=true`. gau stores a `sessionVersion` on each user and in each session, and revoking adds one to the user's version, so older sessions stop working.
+
+The users table needs a `sessionVersion` column for this. `gauSchema()` includes it.
+
+## Define the tables yourself
+
+If you write the tables by hand instead of using `gauSchema()`, keep these TypeScript field names. The SQL column names are up to you.
+
+- Users: `id`, `name`, `email`, `image`, `emailVerified`, `sessionVersion`, `createdAt`, `updatedAt`, and optionally `role`.
+- Accounts: `userId`, `provider`, `providerAccountId`, `type`, `refreshToken`, `accessToken`, `expiresAt`, `tokenType`, `scope`, and `idToken`.
+- Verification: `id`, `value`, `expiresAt`, `version`.
+
+User IDs and account keys, including the accounts' `userId`, must be non-null strings. `createdAt` and `updatedAt` must hold JavaScript `Date` values: `timestamp()` in PostgreSQL, `integer({ mode: 'timestamp' })` in SQLite. `sessionVersion` must be a non-null integer with default `0`. Add a unique index on the lowercased, trimmed email: `getUserByEmail` throws when more than one user matches. The accounts table needs a primary key or unique index on `provider` and `providerAccountId`, and a unique index on `userId` and `provider`. Without them, two links that run at the same time can both succeed. `DrizzleAdapter`'s types reject tables with the wrong columns, but they can't check indexes.
 
 ## Upgrading from Drizzle 0.x
 
-Upgrade both `drizzle-orm` and `drizzle-kit` to the versions above. The adapter call remains `DrizzleAdapter(db, Users, Accounts)`.
+Upgrade both `drizzle-orm` and `drizzle-kit` to the versions above.
 
-- Move `casing: 'snake_case'` from the database client and Kit configuration to `snakeCase.table()` in the schema. Preserve existing SQL column names; explicit column names still work.
-- Use `drizzle({ client })` for libSQL and PostgreSQL clients. D1 continues to use `drizzle(env.DB)`.
-- Remove the old `schema` client option. Gau does not require relational queries. If your application uses them, migrate to Drizzle's `defineRelations()` API and pass `relations` to the client.
-- Use `timestamp()` in PostgreSQL and `integer({ mode: 'timestamp' })` in SQLite for the user's `createdAt` and `updatedAt` fields. Text timestamp columns do not meet the adapter's schema contract.
+- Move `casing: 'snake_case'` from the database client and the Drizzle Kit config to `snakeCase.table()` in the schema. Keep your existing SQL column names; explicit column names still work.
+- Create libSQL and PostgreSQL clients with `drizzle({ client })`. D1 keeps `drizzle(env.DB)`.
+- Remove the `schema` client option. gau doesn't use relational queries. If your app does, move to Drizzle's `defineRelations()` API and pass `relations` to the client.
+- Use `timestamp()` in PostgreSQL and `integer({ mode: 'timestamp' })` in SQLite for the users' `createdAt` and `updatedAt`. Text timestamp columns don't work with the adapter.
 
-Existing Drizzle Kit migration history also needs the [Drizzle 1.0 upgrade procedure](https://orm.drizzle.team/docs/v0-v1-changes). Changing the adapter alone does not require new auth tables or renamed columns.
+Existing Drizzle Kit migration history also needs the [Drizzle 1.0 upgrade procedure](https://orm.drizzle.team/docs/v0-v1-changes). Review the schema and the migration before applying them to an existing database.

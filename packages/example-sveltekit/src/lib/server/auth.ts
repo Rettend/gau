@@ -2,11 +2,15 @@ import * as env from '$env/static/private'
 import { createAuth } from '@rttnd/gau'
 import { DrizzleAdapter } from '@rttnd/gau/adapters/drizzle'
 import { Discord, Facebook, GitHub, Google, Microsoft } from '@rttnd/gau/oauth'
+import { impersonation } from '@rttnd/gau/plugins/impersonation'
+import { lastUsedProvider } from '@rttnd/gau/plugins/lastUsedProvider'
+import { roles } from '@rttnd/gau/plugins/roles'
+import { SvelteKitAuth } from '@rttnd/gau/sveltekit'
 import { db } from './db'
-import { Accounts, Users } from './db/schema'
+import { Accounts, Users, Verification } from './db/schema'
 
 export const auth = createAuth({
-  adapter: DrizzleAdapter(db, Users, Accounts),
+  adapter: DrizzleAdapter(db, { users: Users, accounts: Accounts, verification: Verification }),
   providers: [
     GitHub({
       clientId: env.AUTH_GITHUB_ID,
@@ -32,16 +36,18 @@ export const auth = createAuth({
   jwt: {
     secret: env.AUTH_SECRET,
   },
-  trustHosts: 'all',
-  roles: {
-    adminRoles: ['admin'],
-  },
-  impersonation: {
-    enabled: true,
-    onImpersonate: ({ adminUserId, targetUserId, reason }) => {
-      console.log(`[IMPERSONATION] ${adminUserId} → ${targetUserId} (reason: ${reason ?? 'none'})`)
-    },
-  },
+  errorRedirect: '/auth/error',
+  plugins: [
+    roles(),
+    impersonation({
+      onImpersonate: ({ adminUserId, targetUserId, reason }) => {
+        console.log(`[IMPERSONATION] ${adminUserId} → ${targetUserId} (reason: ${reason ?? 'none'})`)
+      },
+    }),
+    lastUsedProvider(),
+  ],
 })
+
+export const gau = SvelteKitAuth(auth)
 
 export type Auth = typeof auth

@@ -1,6 +1,5 @@
 import { fileURLToPath } from 'node:url'
-import { createHandler } from '@rttnd/gau/core'
-import { auth } from './auth'
+import { gau } from './auth'
 import { createPages } from '../../example-shared/pages'
 
 async function buildClientBundle() {
@@ -24,15 +23,13 @@ async function buildClientBundle() {
 
 await buildClientBundle()
 
-const handler = createHandler(auth)
-
-const pages = createPages(auth, 'bun')
+const pages = createPages(gau, 'bun')
 const styles = Bun.file(fileURLToPath(new URL('../../example-shared/styles.css', import.meta.url)))
 const clientJs = Bun.file(fileURLToPath(new URL('../public/client.js', import.meta.url)))
 
 const server = Bun.serve({
   routes: {
-    '/api/auth/*': handler,
+    '/api/auth/*': gau.handle,
     '/client.js': () => new Response(clientJs, { headers: { 'content-type': 'text/javascript; charset=utf-8' } }),
     '/styles.css': () => new Response(styles, { headers: { 'content-type': 'text/css; charset=utf-8' } }),
     '/': pages,

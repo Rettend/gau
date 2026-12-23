@@ -1,178 +1,166 @@
 ---
-title: Vanilla Client
-description: How to use gau's vanilla JavaScript client for any frontend framework or vanilla JS.
+title: Vanilla client
+description: How to use gau's framework-free JavaScript client in the browser.
 ---
 
-import { Steps } from '@astrojs/starlight/components'
-import Aside from 'starlight-plugin-icons/components/Aside.astro'
-import IconLink from 'starlight-plugin-icons/components/IconLink.astro'
+import { Steps, Aside } from '@/components'
 
-The vanilla client can be used with any frontend setup. It's perfect for:
+The vanilla client, `createAuthClient` from `@rttnd/gau/client/vanilla`, runs in any browser code. Use it with a server such as [Bun.serve](/integrations/bun-serve/) or [Elysia](/integrations/elysia/), with a framework gau has no integration for, or to share one session between [Astro islands](/integrations/astro/). The Svelte, Solid and Marko clients are built on it.
 
-- Backend-only auth setups (Bun.serve, Elysia, etc.)
-- Frameworks not yet supported by `gau`
-- Frameworkless apps
+[Framework integrations](/integrations/#client) explains the concepts shared by all clients: cookie mode and token mode, `fetch` and `fetchOrigins`, and Tauri. This page covers the vanilla API.
 
 <br />
 
 <Steps>
-1. ##### Set up your backend
+1. ##### Create the client
 
-    Follow one of the backend-only integration guides:
+    ```ts title="src/client/auth.ts"
+    import type { Auth } from '../server/auth'
+    import { createAuthClient } from '@rttnd/gau/client/vanilla'
 
-    <div class="row">
-      <IconLink href="/integrations/bun-serve/" icon="i-logos:bun" title="Bun.serve" flat />
-      <IconLink href="/integrations/elysia/" icon="i-icons:elysia" title="Elysia" flat />
-    </div>
+    export const auth = createAuthClient<Auth>({
+      baseUrl: '/api/auth',
+    })
+    ```
 
-    Or use `createHandler` from `@rttnd/gau/core` with any framework that supports standard `Request`/`Response` objects.
+    The `Auth` type is optional. With it, provider IDs are typed as your configured providers, such as `'github' | 'google'`. When the auth server is on another origin, use its full URL as `baseUrl`, such as `https://api.example.com/api/auth`, and [token mode](#token-mode).
 
-2. ##### Create the client
+    Create the client in browser code. On the server, one shared client would mix sessions from different requests.
 
-   Import `createAuthClient` and initialize it with your auth API base URL:
+2. ##### Load the session
 
-   ```ts title="src/auth.ts"
-   import process from 'node:process'
-   import { createAuthClient } from '@rttnd/gau/client/vanilla'
-   import type { Auth } from './server/auth'
+    In cookie mode, pass the session from `getSession()` when the server rendered the page:
 
-   export const auth = createAuthClient<Auth>({
-     baseUrl: process.env.AUTH_BASE_URL, // http://localhost:3000/api/auth in dev
-   })
-   ```
+    ```ts
+    const auth = createAuthClient<Auth>({ baseUrl: '/api/auth', session })
+    ```
 
-   <Aside type="note">
-     The `Auth` type import is optional but provides better types for your configured providers.
-   </Aside>
+    Without a server-rendered session, or in token mode, load the session after handling the redirect in step 4.
 
-3. ##### Use the client
+    In cookie mode, apply fresh server data after navigation with `auth.setSession(session)`. This updates subscribers without a request. Token clients ignore both the initial server session and later calls to `setSession`.
 
-   The client provides methods to manage authentication:
+3. ##### Listen for changes
 
-   ###### Fetch Session
+    ```ts
+    const unsubscribe = auth.onSessionChange((session) => {
+      render(session) // update your UI
+    })
 
-   ```ts
-   const session = await auth.fetchSession()
-   console.log(session.user) // User | null
-   ```
+    // Later, stop listening
+    unsubscribe()
+    ```
 
-   ###### Sign In
+    `auth.session` always holds the current session.
 
-   Redirects to OAuth provider
+4. ##### Handle the redirect
 
-   ```ts
-    window.location.href = await auth.signIn('github', {
-     redirectTo: '/dashboard', // Optional
-   })
-   ```
+    Call `handleRedirectCallback()` on every page load. It finishes a pending sign-in or link in this tab and removes the [callback parameters](/integrations/#cookie-mode-and-token-mode) from the URL. If a token sign-in can't reach the server, `code` stays in the URL: reload, or call it again, within a minute. If there was no callback, load the session unless you already have it from a cookie-based server render:
 
-   ###### Sign Out
+    ```ts
+    try {
+      const handled = await auth.handleRedirectCallback()
+      if (!handled && (auth.strategy === 'token' || !auth.sessionLoaded))
+        await auth.refreshSession()
+    }
+    catch (error) {
+      showError(error) // a GauClientError, for example when the user cancelled sign-in
+    }
+    ```
 
-   ```ts
-   await auth.signOut()
-   ```
+    It returns `true` when it handled a result. By default it updates the URL with `history.replaceState`. Pass a function to update it yourself: `auth.handleRedirectCallback(url => router.replace(url))`.
 
-   ###### Link Account
+5. ##### Sign in and out
 
-   ```ts
-    window.location.href = await auth.linkAccount('google', {
-     redirectTo: '/profile',
-   })
-   ```
+    ```ts
+    // In the sign-in button handler
+    await auth.signIn('github', { redirectTo: '/account' })
 
-   ###### Unlink Account
+    // In the sign-out button handler
+    await auth.signOut()
+    ```
 
-   ```ts
-   await auth.unlinkAccount('google')
-   ```
+    `signIn` takes `redirectTo` and `navigate`, as described in [Signing in](/integrations/#signing-in). Without `redirectTo`, a cookie-mode sign-in returns to `/` and a token-mode sign-in returns to the current origin.
 
-   ###### Refresh Session
+6. ##### Link and unlink accounts
 
-   ```ts
-   await auth.refreshSession()
-   ```
+    `linkAccount` opens the URL that starts the link. Pass `navigate: false` to get the URL and open it yourself:
 
-   ###### Use a Server Session
+    ```ts
+    const url = await auth.linkAccount('google', { redirectTo: '/account', navigate: false })
+    window.location.assign(url)
 
-   Start with the safe session returned by your server helper:
+    // In the disconnect button handler
+    await auth.unlinkAccount('google')
+    ```
 
-   ```ts
-   const auth = createAuthClient({ baseUrl: '/api/auth', session })
-   ```
-
-   After navigation, apply fresh server data with `auth.setSession(session)`. This updates subscribers without making a request. To fetch current data from the server instead, use `auth.refreshSession()`.
-
-   Create shared clients only in browser code. On the server, keep each visitor's session separate.
-
-   ###### Listen to Session Changes
-
-   ```ts
-   const unsubscribe = auth.onSessionChange((session) => {
-     console.log('Session updated:', session)
-     // Update UI, store in state management, etc.
-   })
-
-   // Later: clean up listener
-   unsubscribe()
-   ```
-
-   ###### Handle Redirect Callbacks
-
-   After OAuth redirects back to your app, handle the callback:
-
-   ```ts
-   const handled = await auth.handleRedirectCallback((url) => {
-     window.history.replaceState({}, '', url) // Example
-   })
-
-   if (handled) {
-     console.log('OAuth callback handled, session updated')
-   }
-   ```
-
-4. ##### Next Steps
-   - Learn about [Session Management](/guides/session-management)
-   - Explore [OAuth Providers](/providers/)
-   - See [Security best practices](/guides/security)
+    In token mode, the returned URL works once and expires after five minutes, so navigate to it right away.
 
 </Steps>
 
-#### Session Token Storage
+## Token mode
 
-For browser apps that use bearer tokens instead of session cookies, set `credentials: 'omit'`:
+To keep the session token in the browser instead of a cookie, set `strategy: 'token'`:
 
 ```ts
-const auth = createAuthClient({
-  baseUrl: 'https://auth.example.com/api/auth',
-  credentials: 'omit',
+const auth = createAuthClient<Auth>({
+  baseUrl: 'https://api.example.com/api/auth',
+  strategy: 'token',
+  fetchOrigins: ['https://data.example.com'],
 })
+
+await auth.fetch('https://data.example.com/items') // sends the token
+await auth.fetch('https://other.example.com/items') // doesn't
 ```
 
-Use the server's default `session.strategy: 'auto'` or `'token'`. Add the frontend host to `trustHosts` and allow its origin in CORS. Use an absolute frontend URL for `redirectTo` when the backend is on another origin.
+On the server, keep `session.strategy` at its default `'auto'` or set it to `'token'`, and add the front end's origin to [`trustedOrigins`](/guides/configuration/#trustedorigins). Use a path or a URL on the frontend's own origin for `redirectTo`. See [Cookie mode and token mode](/integrations/#cookie-mode-and-token-mode) for how sign-in works.
 
-Browser sign-in uses PKCE and stores the returned bearer token in `localStorage` under `__gau-session-token`. Call `handleRedirectCallback()` after returning to the app; framework providers do this on mount. Bearer-authenticated requests omit cookies.
+A sign-in completes only if nothing changed since it started. Signing out, or completing another sign-in, discards a late result, and signing out also cancels a sign-in that is still in progress.
 
-Bearer account linking requires the adapter's atomic `verification` store, supported by the built-in memory and Drizzle adapters. Navigate to the URL returned by `linkAccount()` promptly: it is single-use and expires after one minute.
+## API reference
 
-#### API Reference
+### `createAuthClient<Auth>(options)`
 
-##### `createAuthClient<TAuth>(options)`
+Options:
 
-Creates a new auth client instance.
+- `baseUrl` (required): the auth route path or an absolute URL without credentials, a query or a fragment.
+- `session`: a client-safe session to start with, such as one rendered by the server.
+- `strategy`: `'cookie'` by default in browsers, `'token'` by default in Tauri.
+- `tokenStore`: a synchronous `TokenStore` with `getItem`, `setItem` and `removeItem`. Defaults to `localStorage`. If the client can't read, save or remove the token, it throws `TOKEN_STORAGE_FAILED`.
+- `fetchOrigins`: exact origins, besides the origin of `baseUrl`, that `auth.fetch` may send the session token to. Each entry must be an absolute origin, such as `'https://api.example.com'`.
+- `scheme`: your Tauri app's deep-link scheme, such as `'myapp'`. See [Tauri](/runtimes/tauri/).
+- `plugins`: client plugins. See [Plugins](/guides/plugins/).
 
-**Options:**
+### Client
 
-- `baseUrl` (required): Base URL of your auth API
-- `credentials`: Fetch credentials mode; defaults to `'include'` in browsers and `'omit'` in Tauri
+Session:
 
-**Returns:**
+- `session`: the current session.
+- `sessionLoaded`: whether the client has a session from the server, either passed in or loaded.
+- `sessionError`: the last error from loading the session, or `null`. An email code, link or unlink that the server accepted still resolves if loading the session afterwards fails.
+- `refreshSession()`: loads the session from the server, updates `session` and notifies listeners. Returns the session.
+- `setSession(session)`: replaces the session without a request. It does nothing in token mode, where the session comes from the stored token.
+- `onSessionChange(listener)`: calls `listener` with each new session. Returns a function that removes it. While the client has a listener, it also loads the session again when another tab or window signs in or out.
+- `onSessionError(listener)`: calls `listener` with each session error, or `null` when it clears. Returns a function that removes it.
 
-- `fetchSession()`: Fetches the current session from the server
-- `refreshSession()`: Fetches the session, updates client state, and notifies subscribers
-- `applySessionToken(token)`: Applies a session token manually
-- `onSessionChange(listener)`: Subscribes to session changes, returns unsubscribe function
-- `handleRedirectCallback(replaceUrl?)`: Handles OAuth redirect callbacks
-- `signIn(provider, options?)`: Initiates sign-in flow
-- `signOut()`: Signs out the user
-- `linkAccount(provider, options?)`: Links an additional OAuth account
-- `unlinkAccount(provider)`: Unlinks an OAuth account
+Actions:
+
+- `signIn(provider, options?)`: starts sign-in. For OAuth providers, returns the sign-in URL and opens it by default.
+- `signOut(options?)`: signs out and clears this client's stored token. Pass `{ everywhere: true }` to [revoke all sessions](/guides/session-management/#revoking-sessions).
+- `linkAccount(provider, options?)`: for OAuth, returns the link URL and opens it by default. For email, [request and verify a code](/providers/email/).
+- `unlinkAccount(provider)`: unlinks a provider and reloads the session.
+- `handleRedirectCallback(replaceUrl?)`: finishes a sign-in or link when the page returns from the provider.
+- `applySessionToken(token)`: stores a bearer token and reloads the session. Cookie clients reject this with `INVALID_REQUEST`.
+- `fetch(input, init?)`: `fetch` that sends the session token to trusted origins. See [`fetch`](/integrations/#fetch).
+- `startTauriBridge()`: listens for deep links in a Tauri app. Returns a function that stops listening. See [Tauri](/runtimes/tauri/).
+
+Plugins:
+
+- `pluginState`, `onPluginStateChange(listener)` and `pluginActions` expose state and functions added by client plugins.
+
+Client actions throw a `GauClientError` with `code`, `status` and `message`. See [Error handling](/guides/error-handling/).
+
+### Token storage helpers
+
+The module exports `getSessionToken(baseUrl, store?)`, `storeSessionToken(token, baseUrl, store?)` and `clearSessionToken(baseUrl, store?)`. Use the same `baseUrl` and `tokenStore` as your client. The store defaults to `localStorage`.
+
+`REFRESHED_TOKEN_HEADER` is the response header that carries a refreshed token. Prefer `auth.fetch` for API calls: it checks the response origin before storing a refreshed token.

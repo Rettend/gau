@@ -1,3 +1,4 @@
+import { GauConfigError } from '../core/errors'
 import { escapeHtml } from '../core/templates'
 
 export interface EmailMessage {
@@ -36,9 +37,9 @@ export interface EmailConfig {
     resendAfter?: number
     /** Sends per address per hour. Defaults to 5. */
     perAddress?: number
-    /** Sends per IP per hour. Defaults to 20. */
+    /** Sends per client address per hour. An IPv6 /64 counts as one address. Defaults to 20. */
     perIp?: number
-    /** Total sends per hour. Defaults to 100. */
+    /** Sends per hour for the whole app. No limit by default. Required outside development without `getClientAddress`. */
     total?: number
     /** Read the client address from your trusted runtime, not arbitrary forwarded headers. */
     getClientAddress?: (request: Request) => string | null | Promise<string | null>
@@ -47,23 +48,25 @@ export interface EmailConfig {
 
 export interface EmailProvider {
   id: 'email'
-  type: 'email'
+  kind: 'email'
   linkOnly?: boolean
   config: EmailConfig & { mode: 'code' | 'link' | 'both'; expiresIn: number; maxAttempts: number }
 }
 
+export function Email(config: EmailConfig & { linkOnly: true }): EmailProvider & { linkOnly: true }
+export function Email(config: EmailConfig): EmailProvider
 export function Email(config: EmailConfig): EmailProvider {
   const resolved = { ...config, mode: config.mode ?? 'code', expiresIn: config.expiresIn ?? 600, maxAttempts: config.maxAttempts ?? 5 }
-  if (!['code', 'link', 'both'].includes(resolved.mode)) throw new Error('Unknown email mode.')
+  if (!['code', 'link', 'both'].includes(resolved.mode)) throw new GauConfigError('Unknown email mode.')
   for (const value of [
     resolved.expiresIn,
     resolved.maxAttempts,
     ...Object.values(config.rateLimit ?? {}).filter((v) => typeof v === 'number'),
   ]) {
-    if (!Number.isSafeInteger(value) || Number(value) <= 0) throw new Error('Email limits must be positive integers.')
+    if (!Number.isSafeInteger(value) || Number(value) <= 0) throw new GauConfigError('Email limits must be positive integers.')
   }
-  if (!config.from || /[\r\n]/.test(config.from)) throw new Error('Email requires a valid sender address.')
-  return { id: 'email', type: 'email', linkOnly: config.linkOnly, config: resolved }
+  if (!config.from || /[\r\n]/.test(config.from)) throw new GauConfigError('Email requires a valid sender address.')
+  return { id: 'email', kind: 'email', linkOnly: config.linkOnly, config: resolved }
 }
 
 export function renderEmail({
@@ -73,7 +76,7 @@ export function renderEmail({
   purpose,
 }: EmailTemplateContext): Pick<EmailMessage, 'subject' | 'text' | 'html'> {
   const subject = purpose === 'link' ? 'Verify your email' : 'Sign in to your account'
-  const expiry = `Expires at ${expiresAt.toISOString()}. If you did not request this email, you can ignore it.`
+  const expiry = `Expires at ${expiresAt.toUTCString()}. If you did not request this email, you can ignore it.`
   return {
     subject,
     text: [

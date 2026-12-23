@@ -11,14 +11,6 @@
   "permissions": [
     "core:event:default",
     "deep-link:default",
-    "opener:default",
-    {
-      "identifier": "opener:allow-open-url",
-      "allow": [
-        {
-          "url": "*"
-        }
-      ]
-    }
+    "opener:default"
   ]
 }

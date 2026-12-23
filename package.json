@@ -15,8 +15,10 @@
     "fmt:check": "vp fmt --check",
     "check": "cd packages/gau && bun run check",
     "check:test": "cd packages/gau && bun run check:test",
-    "check:tauri": "cargo clippy --manifest-path packages/tauri-plugin-gau/Cargo.toml --all-targets -- -D warnings",
-    "test:tauri": "cargo test --manifest-path packages/tauri-plugin-gau/Cargo.toml",
+    "check:package": "bun scripts/check-package.ts",
+    "check:chatgpt": "bun run --cwd packages/tauri-plugin-gau-chatgpt check",
+    "check:tauri": "cargo clippy --manifest-path packages/tauri-plugin-gau-chatgpt/Cargo.toml --all-targets -- -D warnings",
+    "test:tauri": "cargo test --manifest-path packages/tauri-plugin-gau-chatgpt/Cargo.toml",
     "test": "vp test --project fast",
     "test:pg": "vp test --project pg",
     "test:all": "vp test",
@@ -25,11 +27,12 @@
     "clean": "bun --bun scripts/clean.ts",
     "release": "bun scripts/release.ts",
     "test:release": "bun test scripts/release.test.ts",
-    "release:cargo:check": "cargo publish --dry-run --locked --manifest-path packages/tauri-plugin-gau/Cargo.toml"
+    "test:docs": "bun test scripts/docs.test.ts",
+    "release:cargo:check": "cargo publish --dry-run --locked --manifest-path packages/gau-client/Cargo.toml && cargo publish --dry-run --locked --manifest-path packages/tauri-plugin-gau-chatgpt/Cargo.toml"
   },
   "devDependencies": {
     "@rttnd/release": "^0.1.1",
-    "@solidjs/vite-plugin": "3.0.0-next.46",
+    "@solidjs/vite-plugin": "3.0.1",
     "@sveltejs/kit": "^2.70.3",
     "@sveltejs/vite-plugin-svelte": "^7.3.1",
     "@types/bun": "^1.4.2",
@@ -43,15 +46,12 @@
     "unocss": "^66.10.5",
     "vite": "catalog:",
     "vite-plus": "catalog:",
-    "vite-plugin-solid": "^2.11.14",
-    "vitest": "catalog:",
-    "wrangler": "^4.143.0"
+    "vitest": "catalog:"
   },
   "workspaces": [
     "packages/*"
   ],
   "trustedDependencies": [
-    "@parcel/watcher",
     "better-sqlite3",
     "esbuild",
     "sharp",

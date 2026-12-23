@@ -4,7 +4,7 @@
   "private": true,
   "packageManager": "bun@1.4.2",
   "scripts": {
-    "dev": "bun run --watch src/index.ts",
+    "dev": "NODE_ENV=development bun run --watch src/index.ts",
     "build": "bun build src/index.ts --target bun --outdir dist",
     "check": "tsc --noEmit"
   },

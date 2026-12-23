@@ -1,0 +1,52 @@
+{
+  "name": "@rttnd/gau-chatgpt",
+  "type": "module",
+  "version": "0.1.0",
+  "packageManager": "bun@1.4.2",
+  "description": "ChatGPT account connections for Tauri apps, backed by tauri-plugin-gau-chatgpt",
+  "license": "MIT",
+  "homepage": "https://github.com/Rettend/gau#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Rettend/gau.git",
+    "directory": "packages/tauri-plugin-gau-chatgpt"
+  },
+  "bugs": {
+    "url": "https://github.com/Rettend/gau/issues"
+  },
+  "keywords": [
+    "tauri",
+    "tauri-plugin",
+    "chatgpt",
+    "openai",
+    "oauth"
+  ],
+  "exports": {
+    "./package.json": "./package.json",
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "vp pack && bun scripts/check-package.ts",
+    "prepack": "bun run build",
+    "dev": "vp pack --watch",
+    "check": "tsgo --noEmit -p tsconfig.json && tsgo --noEmit -p tsconfig.test.json",
+    "test": "bun run --cwd ../.. test packages/tauri-plugin-gau-chatgpt",
+    "test:pack": "bun test scripts/pack.test.ts"
+  },
+  "peerDependencies": {
+    "@tauri-apps/api": "^2.6.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/api": "^2.12.0",
+    "@types/node": "^24.19.0",
+    "vite-plus": "catalog:"
+  }
+}

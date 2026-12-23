@@ -1,10 +1,162 @@
 ---
 title: Core API
-description: Core API reference for gau.
-sidebar:
-  badge:
-    text: Todo
-    variant: caution
+description: The server API of @rttnd/gau, its HTTP routes, and the adapter interface.
 ---
 
-Coming soon.
+Everything on this page is exported from `@rttnd/gau`, the server entry point.
+
+## createAuth
+
+`createAuth(options)` checks your configuration and returns the `auth` object that every integration and helper takes. [Configuration](/guides/configuration/) lists the options.
+
+```ts
+import { createAuth } from '@rttnd/gau'
+
+export const auth = createAuth({ adapter, providers, jwt: { secret } })
+```
+
+## createHandler
+
+`createHandler(auth)` returns a function that takes a `Request` and returns a `Promise<Response>`. It serves all of gau's routes, so you can mount it on any server that speaks the Fetch API. The framework integrations call it for you.
+
+```ts
+import { createHandler } from '@rttnd/gau'
+import { auth } from './auth'
+
+const handle = createHandler(auth)
+
+Bun.serve({
+  fetch: request => new URL(request.url).pathname.startsWith('/api/auth')
+    ? handle(request)
+    : new Response('Not found', { status: 404 }),
+})
+```
+
+### Routes
+
+Paths are relative to [`basePath`](/guides/configuration/#basepath), `/api/auth` by default.
+
+| Method | Path | What it does |
+| --- | --- | --- |
+| `GET` | `/session` | Returns the current [client-safe session](/guides/session-management/#reading-the-session). |
+| `GET` | `/jwks` | Returns the public signing keys. Only with `jwt.algorithm: 'ES256'`; otherwise `404`. |
+| `GET` | `/:provider` | Starts a sign-in and redirects to the provider. |
+| `GET` | `/callback/:provider` | Completes a sign-in or link when the provider sends the user back. |
+| `GET` | `/link/:provider` | Starts linking a provider to the signed-in user. |
+| `POST` | `/link/:provider` | Submits the confirmation page gau shows before a link handed over from another app. |
+| `POST` | `/email` | Sends an [email sign-in link or code](/providers/email/#sign-in), or verifies a code. |
+| `POST` | `/link/email` | Sends an email to link an address to the signed-in user, or verifies a link code. |
+| `GET`, `POST` | `/callback/email` | Shows the magic link confirmation page (`GET`), then confirms sign-in or linking (`POST`). |
+| `POST` | `/token` | Exchanges JSON `{ code, codeVerifier }` for `{ token }`. |
+| `POST` | `/signout` | Signs out. `?everywhere=true` revokes all of the user's sessions; `?redirectTo=/path` redirects afterwards. |
+| `POST` | `/unlink/:provider` | Unlinks the signed-in user's account for that provider. |
+| `OPTIONS` | any | Answers CORS preflight requests. |
+
+`GET /:provider` and `GET /link/:provider` accept these query parameters:
+
+- `redirectTo`: where to send the user afterwards. See [Redirects](/guides/security/#redirects) for the accepted values.
+- `prompt`: passed to the provider as its `prompt` parameter.
+- `code_challenge`: a PKCE challenge, required for [token sign-in](/guides/session-management/#token-sessions). With `session.strategy: 'auto'`, it selects token mode. A link keeps the current session.
+- `redirect=false`: return `{ "url": "..." }` as JSON instead of redirecting. For a bearer link this is a [one-time handoff URL](/guides/account-linking/#linking-from-a-native-or-bearer-token-app).
+
+[Plugins](/guides/plugins/) can add routes under `/{pluginId}/...`. Every `POST` route except `/token` requires a trusted `Origin` header; see [Security](/guides/security/#origin-check).
+
+## createWebAuth
+
+`createWebAuth(auth)` is the building block of the framework integrations. Use it to integrate gau with a server that has no integration yet. It returns:
+
+- `handle(request)`: the route handler from `createHandler`.
+- `getSession(request)` and `getServerSession(request)`: the client-safe and full session for a request, cached per request. `getServerSession` returns `null` when nobody is signed in.
+- `attach(locals, request)`: adds `getSession` and `getServerSession` to an object, such as the framework's request locals.
+- `refresh(request, next)`: runs `next()` and adds a refreshed session to its response, as set by [`session.refresh`](/guides/configuration/#sessionrefresh). See [Middleware](/guides/middleware/#session-refresh).
+
+## The auth object
+
+### validateSession
+
+`auth.validateSession(token)` returns the full server session for a session token, or `null` when the token is invalid, expired or revoked:
+
+```ts
+const session = await auth.validateSession(token)
+if (session?.user)
+  console.log(session.user.id)
+```
+
+The result includes linked accounts with their provider tokens. Don't send it to the browser; use `toClientSession` first.
+
+### issueSession
+
+`auth.issueSession(userId, { data, ttl })` creates a session for a user without a sign-in, for example after redeeming an invite. `data` adds custom claims to the token, and `ttl` overrides [`session.ttl`](/guides/configuration/#sessionttl). It returns:
+
+- `token`: the session token, for a bearer client.
+- `cookies`: every `Set-Cookie` header value to send to a browser.
+- `cookie`: the session cookie's value from that list.
+- `cookieName`: the session cookie's name.
+- `maxAge`: the cookie's lifetime in seconds.
+
+```ts
+const { cookies } = await auth.issueSession(user.id)
+return new Response(null, { status: 303, headers: [['Location', '/'], ...cookies.map(cookie => ['Set-Cookie', cookie])] })
+```
+
+### refreshSession
+
+`auth.refreshSession(tokenOrRequest, { ttl, threshold })` issues a new token for a valid session and keeps its custom claims. Pass a token, or a `Request` to read the token from its cookie or `Authorization` header. It returns the same fields as `issueSession` plus `source` (`'cookie'`, `'bearer'` or `'token'`), or `null` when the session is invalid. With `threshold`, a number between 0 and 1, it also returns `null` until the session is past that fraction of its lifetime. Framework middleware and `GET /session` call this for you with the [`session.refresh`](/guides/configuration/#sessionrefresh) settings. See [Refresh tokens](/guides/refresh-tokens/).
+
+### revokeSessions
+
+`auth.revokeSessions(userId)` ends every session of a user. It returns `false` when the user doesn't exist. See [Revoking sessions](/guides/session-management/#revoking-sessions).
+
+### getAccessToken
+
+`auth.getAccessToken(userId, providerId)` returns `{ accessToken, expiresAt }` for the user's linked account, so you can call the provider's API. `providerId` must be one of the configured provider IDs. When the token expires within 60 seconds, gau can refresh it if the account has a refresh token and the provider supports refresh.
+
+It returns `null` unless exactly one linked account has a usable token. After a refresh attempt, gau reads the account again and only returns a valid stored token for that same identity. See [Refresh tokens](/guides/refresh-tokens/).
+
+### signJWT and verifyJWT
+
+`auth.signJWT(payload, options)` signs a JWT for your own use, such as an unsubscribe link. `auth.verifyJWT(token, options)` returns its payload, or `null` when the token is invalid.
+
+These tokens use a key derived from `jwt.secret` that is separate from the session key. `verifyJWT` only accepts tokens made by `signJWT` and returns `null` for session tokens; use `validateSession` for those. A token from `signJWT` has no expiry unless you pass `ttl` in seconds:
+
+```ts
+const token = await auth.signJWT({ list: 'news' }, { sub: user.id, ttl: 60 * 60 * 24 })
+const payload = await auth.verifyJWT<{ list: string, sub: string }>(token)
+```
+
+### unlinkAccount
+
+`auth.unlinkAccount(userId, provider)` removes the user's account for that provider and enforces the [unlinking rules](/guides/account-linking/#unlinking). It takes a user ID, not a session. Use `POST /unlink/:provider` to also check session restrictions such as impersonation. It throws a `GauError` with `ACCOUNT_NOT_LINKED` (the user has no account for that provider), `CANNOT_UNLINK_REQUIRED_PROVIDER`, `CANNOT_UNLINK_LAST_ACCOUNT` or `CANNOT_UNLINK_LAST_LOGIN`.
+
+### Adapter methods
+
+Use `auth.adapter` for [direct database operations](/adapters/#database-methods), such as `auth.adapter.getUser(id)`. These calls bypass hooks and plugins. See the [adapter interface](#adapter-interface) for the full list.
+
+### Other members
+
+- `getJWKS()`: the public keys, only with ES256.
+- `providerMap`, `basePath`, `baseURL`, `trustedOrigins` and the other resolved options, read-only.
+- Methods added by [plugins](/guides/plugins/).
+
+## Helpers
+
+- `toClientSession(session, auth)` and `toClientUser(user, auth)` turn server data into the client-safe form. They include only the standard client fields and [plugin projections](/guides/plugins/#writing-a-plugin). Provider tokens, `sessionVersion` and custom user columns stay on the server. `toClientSession(null, auth)` returns the signed-out session.
+- `getSessionTokenFromRequest(request, auth)` returns `{ token, source }` from the session cookie or the `Authorization: Bearer` header. Pass `auth` so it uses the right cookie name.
+- `cookieName(auth, 'session')` returns the session cookie's name for your configuration.
+- `safeRedirect(value)` returns `value` if it is a safe path on your site, and `/` otherwise.
+- `redirect(url, status?)` builds a redirect `Response`. Unlike `Response.redirect()`, it accepts a relative URL.
+- `ErrorCodes`, `GauError` and `GauConfigError`: see [Error handling](/guides/error-handling/).
+- `REFRESHED_TOKEN_HEADER`: the name of the `X-Refreshed-Token` header.
+
+Types:
+
+- `ClientSessionOf<typeof auth>`: the `GauSession` returned by framework `getSession()`, including your provider IDs and fields from plugin `user` and `session.toClient` functions.
+- `ServerSessionOf<typeof auth>`: the `GauServerSession` that framework `getServerSession()` returns for a signed-in user, including verified plugin claims, custom user columns and full accounts.
+- `ClientSession` and `Session`: the client and server claims inside those objects, respectively.
+- `ProviderIds<typeof auth>`: the union of configured provider IDs.
+- `SignInProviderIds<typeof auth>`: the IDs accepted by `signIn`, excluding providers configured with `linkOnly: true`.
+- `User`, `Account` and `Adapter`: database types.
+
+## Adapter interface
+
+An adapter connects gau to a database. gau ships [Drizzle](/adapters/drizzle/) and in-memory adapters. To support another database, implement the `Adapter` type. See [Writing an adapter](/adapters/#writing-an-adapter).

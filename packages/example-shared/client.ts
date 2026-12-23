@@ -1,9 +1,14 @@
 import type { GauSession } from '@rttnd/gau'
-import { createAuthClient } from '@rttnd/gau/client/vanilla'
+import { createAuthClient, GauClientError } from '@rttnd/gau/client/vanilla'
+import { lastUsedProviderClient } from '@rttnd/gau/plugins/lastUsedProvider/client'
 
 export function mountAuth() {
   const initial = document.getElementById('initial-session')!
-  const auth = createAuthClient({ baseUrl: '/api/auth', session: JSON.parse(initial.textContent!) as GauSession })
+  const auth = createAuthClient({
+    baseUrl: '/api/auth',
+    session: JSON.parse(initial.textContent!) as GauSession,
+    plugins: { lastUsedProvider: lastUsedProviderClient() },
+  })
   const labels: Record<string, string> = {
     github: 'GitHub',
     google: 'Google',
@@ -27,8 +32,8 @@ export function mountAuth() {
     if (refresh) refresh.disabled = true
     try {
       await action()
-    } catch {
-      error.textContent = 'Could not update the session. Try again.'
+    } catch (cause) {
+      error.textContent = cause instanceof GauClientError ? cause.message : 'Could not update the session. Try again.'
       error.hidden = false
     } finally {
       if (refresh) refresh.disabled = false
@@ -60,6 +65,8 @@ export function mountAuth() {
   }
 
   function render(session: GauSession) {
+    // Sign-out publishes a guest session before the server clears the cookie.
+    if (signout.disabled) return
     if (!session.user && location.pathname !== '/') {
       location.replace('/')
       return
@@ -71,25 +78,24 @@ export function mountAuth() {
     const data = document.getElementById('session-data')
     if (!data) return
     data.textContent = JSON.stringify(session, null, 2)
-    const linked = session.accounts?.map((account) => account.provider) ?? []
-    const available = (session.providers ?? []).filter((provider) => !linked.includes(provider))
+    const available = session.user ? session.linkProviders : session.providers
     const signin = document.getElementById('signin')!
     const accounts = document.getElementById('linked')!
     const unlinked = document.getElementById('unlinked')!
     signin.replaceChildren()
     accounts.replaceChildren()
     unlinked.replaceChildren()
-    document.getElementById('signin-section')!.hidden = !!session.user
+    document.getElementById('signin-section')!.hidden = !!session.user || !available.length
     document.getElementById('linked-section')!.hidden = !session.user
     document.getElementById('unlinked-section')!.hidden = !session.user || !available.length
-    for (const provider of linked) {
+    for (const { provider, canUnlink } of session.accounts ?? []) {
       const item = document.createElement('div')
       item.className = 'example-panel example-row'
       const label = document.createElement('span')
       label.textContent = labels[provider] ?? provider
       const unlink = button('×', () => auth.unlinkAccount(provider))
       unlink.setAttribute('aria-label', `Unlink ${label.textContent}`)
-      unlink.disabled = linked.length === 1
+      unlink.disabled = !canUnlink
       item.append(label, unlink)
       addIcon(item, provider)
       accounts.append(item)
@@ -98,9 +104,16 @@ export function mountAuth() {
       const target = session.user ? unlinked : signin
       const providerButton = button(labels[provider] ?? provider, async () => {
         const options = { redirectTo: `${location.origin}/account` }
-        location.href = session.user ? await auth.linkAccount(provider, options) : await auth.signIn(provider, options)
+        if (session.user) await auth.linkAccount(provider, options)
+        else await auth.signIn(provider, options)
       })
       addIcon(providerButton, provider)
+      if (!session.user && auth.lastUsedProvider === provider) {
+        const badge = document.createElement('span')
+        badge.className = 'example-badge'
+        badge.textContent = 'Last used'
+        providerButton.append(badge)
+      }
       target.append(providerButton)
     }
   }
@@ -108,7 +121,15 @@ export function mountAuth() {
   auth.onSessionChange(render)
   render(auth.session)
   signout.onclick = () => {
-    void run(() => auth.signOut())
+    void run(async () => {
+      signout.disabled = true
+      try {
+        await auth.signOut()
+      } finally {
+        signout.disabled = false
+        render(auth.session)
+      }
+    })
   }
   if (refresh)
     refresh.onclick = () => {

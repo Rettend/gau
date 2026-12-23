@@ -1,45 +1,54 @@
 ---
 title: ChatGPT
-description: Use a ChatGPT plan in a local app or add ChatGPT sign-in to a website.
+description: Use a ChatGPT plan in a Tauri desktop app, or add Sign in with ChatGPT to a website.
 ---
 
-ChatGPT supports two flows:
+This page covers two separate features:
 
-- **[Local apps](#local-apps)** can use an eligible user's ChatGPT plan with their permission, without a preregistered client ID or secret.
-- **[Web apps](#web-apps)** can sign users in with a registered OpenAI OAuth client. This flow is currently limited to selected commercial partners in OpenAI's limited trial.
+- **[Local apps](#local-apps)**: a Tauri desktop app connects to the user's ChatGPT account and makes OpenAI requests on their ChatGPT plan. This uses the `tauri-plugin-gau-chatgpt` Rust plugin with the `@rttnd/gau-chatgpt` bindings, both version `0.1.0`. It needs no gau server, and the connection is separate from any gau session.
+- **[Web apps](#web-apps)**: the `ChatGPT` provider in `@rttnd/gau/oauth` signs users in to your app on a gau server. It doesn't give access to their ChatGPT plan or conversations.
 
 ## Local apps
 
-For eligible open-source and locally hosted apps, users can grant access to their ChatGPT plan without a preregistered client ID or secret. Local support currently targets Tauri desktop apps. See [OpenAI's availability guidance](https://developers.openai.com/siwc/token-sharing-open-source) for eligibility and plan access.
+Eligible open-source and locally hosted apps can use a user's ChatGPT plan with their permission, without a preregistered client ID or secret. See [OpenAI's guidance](https://developers.openai.com/siwc/token-sharing-open-source) for which apps and plans qualify.
 
 ### Tauri desktop apps
 
-The native plugin handles browser sign-in, credential storage, refresh, and requests to OpenAI. Tokens stay in Rust, outside the webview. This connection is separate from a gau app session.
+The plugin opens the sign-in in the system browser, saves accounts, refreshes credentials and sends requests to OpenAI. Credentials stay in Rust and are never passed to the webview. It runs on Windows, macOS and Linux and requires Rust 1.88 or later.
 
 #### Install
 
-Add gau to your frontend:
+Add the bindings to your frontend:
 
 ```sh
-bun add @rttnd/gau @tauri-apps/api@2
+bun add @rttnd/gau-chatgpt @tauri-apps/api@2
 ```
 
-Add the Rust plugin from your app's `src-tauri` directory:
+Add the plugin from your app's `src-tauri` directory:
 
 ```sh
-cargo add tauri-plugin-gau
+cargo add tauri-plugin-gau-chatgpt
 ```
 
-Register the plugin on your existing Tauri builder:
+Register it on your Tauri builder:
 
 ```rust title="src-tauri/src/lib.rs"
 tauri::Builder::default()
-    .plugin(tauri_plugin_gau::init())
+    .plugin(tauri_plugin_gau_chatgpt::init())
     .run(tauri::generate_context!())
     .expect("error while running tauri application");
 ```
 
-Add `gau:default` to the capability for the window that uses ChatGPT:
+If the same app also builds for Android or iOS, add the dependency only for desktop targets and register the plugin inside `#[cfg(desktop)]`:
+
+```toml title="src-tauri/Cargo.toml"
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-gau-chatgpt = "0.1.0"
+```
+
+#### Permissions
+
+Add `gau-chatgpt:default` to the capability of the window that uses ChatGPT. It allows every command the bindings use except `reset()`. To offer [a reset](#reset-saved-accounts), add `gau-chatgpt:allow-chatgpt-reset` too.
 
 ```json title="src-tauri/capabilities/default.json"
 {
@@ -48,34 +57,41 @@ Add `gau:default` to the capability for the window that uses ChatGPT:
   "windows": ["main"],
   "permissions": [
     "core:default",
-    "gau:default"
+    "gau-chatgpt:default"
   ]
 }
 ```
 
-The plugin uses `productName` and `identifier` from your Tauri config and saves data in Tauri's app-local data directory. Set your app's name and keep its identifier stable. App registration and local identity are saved automatically.
+Grant it only to windows that show your own app. Any page loaded in such a window can send requests on the user's ChatGPT plan.
 
-Credentials are stored in an encrypted file with its key in the operating system's credential store. On Linux, a Secret Service keyring, such as GNOME Keyring or KWallet with Secret Service enabled, must be running and unlocked.
+#### App identity and storage
 
-For app sessions through a hosted backend instead, follow the shared [Tauri guide](/runtimes/tauri/).
+The plugin identifies your app by `productName` and `identifier` from your Tauri config, and saves its registration and accounts in Tauri's app-local data directory. Set a real app name. Keep the identifier stable after release: Tauri names the data directory after it, so a new identifier starts with no saved accounts.
+
+Saved credentials are encrypted, and the key is kept in the operating system's credential store. On Linux, a Secret Service keyring, such as GNOME Keyring or KWallet with Secret Service enabled, must be running and unlocked.
+
+Requests to OpenAI trust the operating system's certificates and use the system proxy, so they work behind a proxy that inspects TLS.
 
 #### Sign in and make requests
 
 ```ts title="src/chatgpt.ts"
-import { createChatGPT } from '@rttnd/gau/runtimes/tauri'
+import { createChatGPT } from '@rttnd/gau-chatgpt'
 
 export const chatgpt = createChatGPT()
 
 const account = await chatgpt.signIn()
-if (account.status !== 'ready') throw new Error('ChatGPT plan access is needed')
+if (account.status !== 'ready')
+  throw new Error('This account has not allowed ChatGPT plan access.')
 
 const fetch = chatgpt.createFetch(account.id)
-const catalog = await fetch('https://api.openai.com/v1/models')
-if (!catalog.ok) throw new Error(`Could not load models (${catalog.status})`)
 
+const catalog = await fetch('https://api.openai.com/v1/models')
+if (!catalog.ok)
+  throw new Error(`Could not load models (${catalog.status})`)
 const { models } = await catalog.json()
 const model = models.find((model: { visibility: string }) => model.visibility === 'list')
-if (!model) throw new Error('No models are available')
+if (!model)
+  throw new Error('No models are available.')
 
 const response = await fetch('https://api.openai.com/v1/responses', {
   method: 'POST',
@@ -87,50 +103,58 @@ const response = await fetch('https://api.openai.com/v1/responses', {
     stream: true,
   }),
 })
-if (!response.ok) throw new Error(`Request failed (${response.status})`)
+if (!response.ok)
+  throw new Error(`Request failed (${response.status})`)
 // Read response.body as a stream of server-sent events.
 ```
 
-Use the selected account's catalog for your model picker: display `display_name` and send `slug` as the model. Reload it when the user switches accounts.
+`createFetch(account.id)` returns a function that works like `fetch`. Rust adds the account's credentials and refreshes them when needed, so you don't need an API key. HTTP errors come back as a normal `Response`, so check `response.ok` and `response.status`.
 
-`createFetch(account.id)` returns a fetch-compatible function for plain requests or a JavaScript inference SDK's custom fetch option. It adds credentials and refreshes them in Rust; you do not need an API key. HTTP errors return a standard `Response`, so check `response.ok` and `response.status`.
+It only accepts these requests to `https://api.openai.com`:
 
-<details>
-<summary>Use the OpenAI JavaScript SDK</summary>
+- `GET /v1/models` and `GET /v1/models/{id}`
+- `POST /v1/responses`, with a UTF-8 JSON object. Set `store: false`, `stream: true` and pass `input` as an array, even for one message. The plugin rejects malformed JSON, missing fields and string input with `unsupported_request` before sending the request.
 
-Install `openai`, then pass the native fetch function to the SDK:
+Read the stream to its last event. A request succeeded only when you receive `response.completed`, not when the HTTP status is 200. See [OpenAI's models and inference guide](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference) for request limits and stream handling.
+
+Build your model picker from the selected account's catalog: show `display_name` and send `slug` as the model. Load it again when the user switches accounts.
+
+To use the OpenAI JavaScript SDK, install `openai` and pass the fetch function:
 
 ```ts
 import OpenAI from 'openai'
 
 const openai = new OpenAI({
-  apiKey: 'native-managed',
+  apiKey: 'native-managed', // Placeholder. The SDK requires a value; Rust supplies the real credential.
   dangerouslyAllowBrowser: true,
   fetch: chatgpt.createFetch(account.id),
   maxRetries: 0,
 })
 ```
 
-The SDK requires an `apiKey` value and permission to run in the webview. This value is a placeholder; Rust supplies the real credential. Use `openai.responses.create()` with the same streaming options shown above.
+Pass the same request shape to the SDK:
 
-</details>
+```ts
+const stream = await openai.responses.create({
+  model: model.slug,
+  input: [{ role: 'user', content: 'Hello!' }],
+  store: false,
+  stream: true,
+})
+```
 
-The fetch function supports only `GET /v1/models`, `GET /v1/models/{id}`, and `POST /v1/responses` at `https://api.openai.com`.
+#### Manage saved accounts
 
-Responses requests must use `store: false`, `stream: true`, and an input array. Read the stream through its terminal event; success means receiving `response.completed`, not just an HTTP success status. See [OpenAI's models and inference guide](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference) for request limits and stream handling.
+`chatgpt.listAccounts()` returns the saved accounts, without credentials. There is no default account: let the user choose one, and pass its `id` to `createFetch` or `signOut`. `chatgpt.signIn()` adds an account, and `chatgpt.signIn({ accountId })` signs in again to a saved one.
 
-### Manage saved accounts
+Check an account's `status` before making requests:
 
-`chatgpt.listAccounts()` returns saved account metadata without tokens. Let users choose an account, and pass its ID to `createFetch` or `signOut`; there is no default account. Use `chatgpt.signIn()` to add one, or `chatgpt.signIn({ accountId: account.id })` to sign in again for a saved account.
-
-Check `account.status` before making requests:
-
-- `ready`: the account has ChatGPT plan permission.
-- `identity-only`: the user signed in without granting plan access.
-- `signed-out`: local credentials were removed.
+- `ready`: the account allows ChatGPT plan access.
+- `identity-only`: the user signed in without allowing plan access.
+- `signed-out`: the account's credentials were removed.
 - `reauth-required`: the user needs to sign in again.
 
-When the user chooses to grant plan access, ask for consent again:
+If the user decides to allow plan access later, ask for consent again:
 
 ```ts
 await chatgpt.signIn({ accountId: account.id, prompt: 'consent' })
@@ -139,56 +163,86 @@ await chatgpt.signIn({ accountId: account.id, prompt: 'consent' })
 To disconnect an account:
 
 ```ts
-const result = await chatgpt.signOut(account.id)
+const { revocation } = await chatgpt.signOut(account.id)
 ```
 
-This removes its local credentials and keeps the saved registration. If `result.revocation` is `failed`, local sign-out succeeded but remote revocation was not confirmed. The user can disconnect the app in ChatGPT settings.
+This removes the account's credentials and keeps it in the saved list as `signed-out`. `revocation` is `'revoked'` when OpenAI confirmed it revoked the credentials, `'not-attempted'` when there was nothing to revoke, and `'failed'` when OpenAI didn't confirm within 20 seconds. After a failure, the user can disconnect the app in their ChatGPT settings.
 
-Pass an `AbortSignal` as `signIn({ signal })` or in the fetch options to cancel work. `chatgpt.close()` cancels this client's pending work without signing out saved accounts.
+To cancel work, pass an `AbortSignal` as `signIn({ signal })` or in the fetch options; the call then rejects with an `AbortError`. `chatgpt.close()` cancels all of this client's pending work, which rejects with `client_closed`, and doesn't sign out any account.
+
+#### Errors
+
+Failed calls reject with a `ChatGPTError`. Its `code` is a snake_case string, and its `message` is written to show to the user and says what to do next. Codes an app should handle:
+
+- `access_denied`: the user declined the sign-in.
+- `authorization_timeout`: the user didn't finish the sign-in in time.
+- `browser_unavailable` or `browser_open_failed`: the system browser couldn't be opened.
+- `reauth_required`, `invalid_credential`, `invalid_grant`, `token_expired`, `refresh_token_expired`: the sign-in is no longer valid. Offer `signIn({ accountId })`.
+- `insufficient_scope`: the account hasn't allowed plan access. Offer `signIn({ accountId, prompt: 'consent' })`.
+- `identity_mismatch`: the user signed in with a different ChatGPT account than the one they chose.
+- `account_not_found`: the account is no longer saved.
+- `keystore_unavailable`: the operating system's credential store is locked or unavailable.
+- `store_unreadable`: the saved accounts can't be read. See [Reset saved accounts](#reset-saved-accounts).
+- `network_error`, `request_timeout`, `too_many_requests`, `temporarily_unavailable`, `server_error`: try again later.
+- `unsupported_url`: the request isn't one of the [supported requests](#sign-in-and-make-requests).
+- `invalid_clock`: the device's clock is wrong. Ask the user to correct it and sign in again.
+- `invalid_id_token`: the sign-in couldn't be verified. In Rust, the error's `message` names the reason.
+
+The full list is in `ERROR_MESSAGES` in the bindings' [source](https://github.com/Rettend/gau/blob/main/packages/tauri-plugin-gau-chatgpt/guest-js/index.ts). A code without a message there still appears in `code`, with the message "ChatGPT request failed (code)."
+
+#### Reset saved accounts
+
+If the saved accounts can't be read, for example because the operating system's credential store lost the key, every call fails with `store_unreadable`. Offer the user a reset:
+
+```ts
+await chatgpt.reset()
+```
+
+`reset()` deletes every saved account and the encryption key, so the user can connect again. It can't revoke the old tokens with OpenAI; the user can disconnect the app in their ChatGPT settings. Tell the user this before they confirm.
+
+`gau-chatgpt:default` doesn't allow `reset()`, so that any page in the window can't delete the user's accounts. Add the permission to the capability of the window that offers the reset:
+
+```json title="src-tauri/capabilities/default.json"
+{
+  "permissions": [
+    "core:default",
+    "gau-chatgpt:default",
+    "gau-chatgpt:allow-chatgpt-reset"
+  ]
+}
+```
 
 ## Web apps
 
-The `ChatGPT` provider signs users in to your app. It does not grant access to their ChatGPT plan or conversations. This web flow requires a registered OpenAI OAuth client and is currently available only to selected commercial partners through OpenAI's limited trial.
-
-### Resources
-
-- [OpenAI website sign-in guide](https://developers.openai.com/siwc/website)
-- [Request an OAuth client](https://developers.openai.com/siwc/request-client-id)
-
-### Environment variables
-
-```txt title=".env"
-OPENAI_CLIENT_ID=
-```
-
-Set `OPENAI_CLIENT_SECRET` only if OpenAI issued one for your client. Keep it on the server.
+The `ChatGPT` provider signs users in to your app with their ChatGPT identity. It needs an OAuth client registered with OpenAI, which is available only to selected commercial partners in OpenAI's limited trial. See OpenAI's [website sign-in guide](https://developers.openai.com/siwc/website) and [request a client ID](https://developers.openai.com/siwc/request-client-id).
 
 ### Callback URL
 
-Register the full callback URL with OpenAI, including your app's origin:
+Register the full callback URL with OpenAI for each environment you use. It must match exactly:
 
 ```txt
 https://example.com/api/auth/callback/chatgpt
 ```
 
-The URL must match exactly. Register the callback for each environment you use.
+Replace `https://example.com` with your app's public origin (your `baseURL`, or the request's origin when `baseURL` isn't set). `/api/auth` is the default `basePath`.
 
-### Config
+### Configure
 
-Set up [verification storage](/adapters/drizzle/#verification-storage) before enabling this provider.
-
-The `openid`, `profile`, and `email` identity scopes are requested by default.
+```txt title=".env"
+OPENAI_CLIENT_ID=
+```
 
 ```ts title="auth.ts"
 import process from 'node:process'
+import { createAuth } from '@rttnd/gau'
 import { DrizzleAdapter } from '@rttnd/gau/adapters/drizzle'
-import { createAuth } from '@rttnd/gau/core'
 import { ChatGPT } from '@rttnd/gau/oauth'
 import { db } from './db'
 import { Accounts, Users, Verification } from './schema'
 
 export const auth = createAuth({
-  adapter: DrizzleAdapter(db, Users, Accounts, Verification),
+  adapter: DrizzleAdapter(db, { users: Users, accounts: Accounts, verification: Verification }),
+  jwt: { secret: process.env.AUTH_SECRET! },
   providers: [
     ChatGPT({
       clientId: process.env.OPENAI_CLIENT_ID!,
@@ -197,18 +251,19 @@ export const auth = createAuth({
 })
 ```
 
-If OpenAI issued a client secret, add it to the `ChatGPT` config:
+Options:
 
-```ts
-clientSecret: process.env.OPENAI_CLIENT_SECRET!,
-```
+- `clientId` (required).
+- `clientSecret`: set it only if OpenAI issued one for your client, and keep it on the server.
+- `scopes`: the default is `['openid', 'profile', 'email']`. Only these identity scopes are allowed, and `openid` is required.
+- `id`, `redirectUri`, `params` and `linkOnly`, as for the other [OAuth providers](/providers/github/#options). The default `id` is `'chatgpt'`.
 
 ### Sign in
 
 Use your [client integration](/integrations/) with the provider ID `chatgpt`:
 
 ```ts
-await auth.signIn('chatgpt')
+await authClient.signIn('chatgpt')
 ```
 
-ChatGPT accounts are not automatically linked by email. A signed-in user can link ChatGPT with `auth.linkAccount('chatgpt')`; see [Account Linking](/guides/account-linking/).
+gau doesn't store ChatGPT tokens, so `auth.getAccessToken(userId, 'chatgpt')` returns `null`. ChatGPT sign-ins never link to existing users by email. A signed-in user can link ChatGPT with `authClient.linkAccount('chatgpt')`; see [account linking](/guides/account-linking/).

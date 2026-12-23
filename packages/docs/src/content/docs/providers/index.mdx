@@ -1,21 +1,40 @@
 ---
 title: Providers
-description: Sign in with email or an OAuth provider.
+description: Sign in with email, OAuth, or Steam OpenID.
 ---
 
-import IconLink from 'starlight-plugin-icons/components/IconLink.astro'
-import Link from '~/components/Link.astro'
+import { IconLink, IconLinkGroup } from '@/components'
 
-`gau` uses <Link href="https://arcticjs.dev/">ArcticJS</Link> and can work with any OAuth provider, it's just a little extra work sometimes to get the user's verified email.
+A provider is a way to sign in. Import the providers you want and pass them to `providers` in `createAuth`. You can combine email and social providers in the same list.
 
-For email codes and magic links, use the [Email provider](/providers/email/). You can combine email and social logins in the same provider list.
+<IconLinkGroup>
+  <IconLink href="/providers/email/" icon="ph:envelope-duotone" title="Email" />
+  <IconLink href="/providers/oidc/" icon="ph:key-duotone" title="OIDC and OAuth 2.0" />
+  <IconLink href="/providers/github/" icon="simple-icons:github" title="GitHub" />
+  <IconLink href="/providers/discord/" icon="local:discord" title="Discord" />
+  <IconLink href="/providers/steam/" icon="simple-icons:steam" title="Steam" />
+  <IconLink href="/providers/google/" icon="logos:google-icon" title="Google" />
+  <IconLink href="/providers/chatgpt/" icon="simple-icons:openai" title="ChatGPT" />
+  <IconLink href="/providers/microsoft/" icon="logos:microsoft-icon" title="Microsoft" />
+  <IconLink href="/providers/facebook/" icon="logos:facebook" title="Facebook" />
+</IconLinkGroup>
 
-<div class="row">
-  <IconLink href="/providers/email/" icon="i-ph:envelope-duotone" title="Email" flat />
-  <IconLink href="/providers/github/" icon="i-simple-icons:github" title="GitHub" flat />
-  <IconLink href="/providers/discord/" icon="i-bigicons:discord" title="Discord" flat />
-  <IconLink href="/providers/google/" icon="i-logos:google-icon" title="Google" flat />
-  <IconLink href="/providers/chatgpt/" icon="i-simple-icons:openai" title="ChatGPT" flat />
-  <IconLink href="/providers/microsoft/" icon="i-logos:microsoft-icon" title="Microsoft" flat />
-  <IconLink href="/providers/facebook/" icon="i-logos:facebook" title="Facebook" flat />
-</div> 
+Email is in `@rttnd/gau/email`. Every other provider is in `@rttnd/gau/oauth`.
+
+## Callback URLs
+
+Each OAuth and OpenID provider returns to `<origin><basePath>/callback/<provider ID>`. With the default `basePath` of `/api/auth`, GitHub's callback is:
+
+```txt
+https://example.com/api/auth/callback/github
+```
+
+The origin is your `baseURL`, or the request's origin when `baseURL` isn't set. Register this exact URL with the provider for each environment you use.
+
+## Provider IDs
+
+A provider's ID is the name in its routes and in `signIn('<id>')`. Each ID must be unique and can't be the name of a gau route: `session`, `jwks`, `link`, `callback`, `email`, `signout`, `token` or `unlink`. Each provider in `@rttnd/gau/oauth` has a default ID, such as `github`, and takes an `id` option to change it, for example to add a second GitHub app. The email provider's ID is always `email`. gau stores linked accounts under the ID, so don't change it after people have signed in.
+
+## Custom providers
+
+To connect a service that has no built-in provider, use the generic [OIDC or OAuth 2.0](/providers/oidc/) provider, or [write your own](/providers/oidc/#write-a-custom-provider).

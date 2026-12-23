@@ -2,7 +2,6 @@
   import type { Snippet } from 'svelte'
   // @ts-expect-error svelte-kit
   import { goto } from '$app/navigation'
-  import { BROWSER } from 'esm-env'
   import { useAuth } from '../index.svelte'
 
   type Props = {
@@ -16,7 +15,7 @@
   const auth = useAuth()
 
   $effect(() => {
-    if (BROWSER && !auth.isLoading && !auth.session?.user)
+    if (!auth.isLoading && !auth.session?.user)
       goto(redirectTo)
   })
 </script>

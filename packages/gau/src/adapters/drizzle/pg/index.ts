@@ -1,0 +1,1 @@
+export { gauSchema } from './schema'

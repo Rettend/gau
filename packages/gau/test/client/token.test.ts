@@ -37,23 +37,23 @@ describe('token helpers', () => {
 
   describe('token storage', () => {
     it('storeSessionToken should set localStorage only (not cookies)', () => {
-      tokenHelpers.storeSessionToken('my-secret-token')
-      expect(localStorageMock.getItem(SESSION_TOKEN_KEY)).toBe('my-secret-token')
+      tokenHelpers.storeSessionToken('my-secret-token', '/api/auth')
+      expect(localStorageMock.getItem(tokenHelpers.sessionTokenKey('/api/auth'))).toBe('my-secret-token')
     })
 
     it('getSessionToken should retrieve from localStorage', () => {
-      localStorageMock.setItem(SESSION_TOKEN_KEY, 'my-retrieved-token')
-      expect(tokenHelpers.getSessionToken()).toBe('my-retrieved-token')
+      localStorageMock.setItem(tokenHelpers.sessionTokenKey('/api/auth'), 'my-retrieved-token')
+      expect(tokenHelpers.getSessionToken('/api/auth')).toBe('my-retrieved-token')
     })
 
     it('getSessionToken returns null when not set', () => {
-      expect(tokenHelpers.getSessionToken()).toBeNull()
+      expect(tokenHelpers.getSessionToken('/api/auth')).toBeNull()
     })
 
     it('clearSessionToken should remove from localStorage', () => {
-      localStorageMock.setItem(SESSION_TOKEN_KEY, 'token-to-clear')
-      tokenHelpers.clearSessionToken()
-      expect(localStorageMock.getItem(SESSION_TOKEN_KEY)).toBeNull()
+      localStorageMock.setItem(tokenHelpers.sessionTokenKey('/api/auth'), 'token-to-clear')
+      tokenHelpers.clearSessionToken('/api/auth')
+      expect(localStorageMock.getItem(tokenHelpers.sessionTokenKey('/api/auth'))).toBeNull()
     })
   })
 
@@ -62,15 +62,15 @@ describe('token helpers', () => {
       const response = new Response(null, {
         headers: { [REFRESHED_TOKEN_HEADER]: 'new-refreshed-token' },
       })
-      tokenHelpers.handleRefreshedToken(response)
-      expect(localStorageMock.getItem(SESSION_TOKEN_KEY)).toBe('new-refreshed-token')
+      tokenHelpers.handleRefreshedToken(response, '/api/auth')
+      expect(localStorageMock.getItem(tokenHelpers.sessionTokenKey('/api/auth'))).toBe('new-refreshed-token')
     })
 
     it('does nothing when header is not present', () => {
-      localStorageMock.setItem(SESSION_TOKEN_KEY, 'original-token')
+      localStorageMock.setItem(tokenHelpers.sessionTokenKey('/api/auth'), 'original-token')
       const response = new Response(null)
-      tokenHelpers.handleRefreshedToken(response)
-      expect(localStorageMock.getItem(SESSION_TOKEN_KEY)).toBe('original-token')
+      tokenHelpers.handleRefreshedToken(response, '/api/auth')
+      expect(localStorageMock.getItem(tokenHelpers.sessionTokenKey('/api/auth'))).toBe('original-token')
     })
   })
 

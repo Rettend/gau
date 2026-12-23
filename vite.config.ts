@@ -1,6 +1,5 @@
-import solid2 from '@solidjs/vite-plugin'
+import solid from '@solidjs/vite-plugin'
 import { svelte } from '@sveltejs/vite-plugin-svelte'
-import solid from 'vite-plugin-solid'
 import { defineConfig } from 'vite-plus'
 
 const generatedFiles = [
@@ -10,6 +9,9 @@ const generatedFiles = [
   '**/.svelte-kit/**',
   '**/.astro/**',
   '**/.starlight-icons/**',
+  '**/.nimbus/**',
+  '**/.cloudflare/**',
+  '**/.wrangler/**',
   '**/.vinxi/**',
   '**/.output/**',
   '**/public/client.js',
@@ -19,11 +21,7 @@ const generatedFiles = [
 
 export default defineConfig({
   // Compile framework sources so uncovered components appear in coverage too.
-  plugins: [
-    solid({ include: '**/src/client/solid/**/*.tsx', hot: false, ssr: true }),
-    solid2({ include: '**/src/client/solid2/**/*.tsx', hot: false, ssr: true }),
-    svelte({ configFile: false }),
-  ],
+  plugins: [solid({ include: '**/src/client/solid/**/*.tsx', refresh: false, ssr: true }), svelte({ configFile: false })],
   ssr: { external: ['$app/navigation'] },
   test: {
     environment: 'node',
@@ -39,7 +37,7 @@ export default defineConfig({
         test: {
           name: 'fast',
           globals: true,
-          include: ['packages/gau/test/**/*.test.{ts,tsx,svelte}'],
+          include: ['packages/gau/test/**/*.test.{ts,tsx,svelte}', 'packages/tauri-plugin-gau-chatgpt/guest-js/**/*.test.ts'],
           exclude: ['packages/gau/test/adapters/drizzle/pg.test.ts'],
           environment: 'node',
           setupFiles: ['packages/gau/test/setup.ts'],

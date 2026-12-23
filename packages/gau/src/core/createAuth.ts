@@ -1,212 +1,112 @@
-import type { OAuth2Tokens } from 'arctic'
 import type { SerializeOptions } from 'cookie'
-import type { SignOptions, VerifyOptions } from '../jwt'
-import type { AuthUser, OAuthProvider, OAuthProviderConfig, ProviderProfileOverrides } from '../oauth'
-import type { Cookies } from './cookies'
+import type { JSONWebKeySet } from 'jose'
+import type { AuthHooks } from './hooks'
+import type { AnyPlugin, PluginKit, PluginsApi, PluginsClaims, PluginsUser } from './plugins'
 import type { AuthProvider } from './providers'
-import type { Adapter, GauServerSession } from './index'
-import { parseCookie, stringifySetCookie } from 'cookie'
-import { sign, verify } from '../jwt'
-import { DEFAULT_COOKIE_SERIALIZE_OPTIONS, SESSION_COOKIE_NAME, SESSION_STASH_COOKIE_NAME } from './cookies'
-import { AuthError, ErrorCodes, GauError } from './index'
+import type { OAuthTokens } from '../oauth'
+import type { Account, Adapter, GauServerSession, User } from './types'
+import { stringifySetCookie } from 'cookie'
+import { DEV } from 'esm-env'
+import { hex } from '../shared/hex'
+import { AUTH_INTERNALS } from './authInternals'
+import {
+  cookieName,
+  cookiePolicy,
+  Cookies,
+  DEFAULT_COOKIE_SERIALIZE_OPTIONS,
+  parseCookies,
+  setSessionEpoch,
+} from './cookies'
+import { ErrorCodes, GauConfigError, GauError } from './errors'
+import { RESERVED_AUTH_SEGMENTS } from './handler'
+import { prepareJWT } from './jwt'
+import { resolveTrustedOrigins } from './origins'
+import { composeHooks, pluginUserFields, verifyPluginSession } from './plugins'
+import { parseBaseURL } from './publicURL'
 import { getSessionTokenFromRequest } from './utils'
 import { isEmailProvider } from './providers'
 
 type ProviderId<P> = P extends { id: infer T extends string } ? T : never
-export type ProviderIds<T> = T extends { providerMap: Map<infer K extends string, any> } ? K : string
+export type ProviderIds<T> = T extends { providerMap: ReadonlyMap<infer K extends string, any> } ? K : string
+export type SignInProviderIds<T> = T extends { providerMap: ReadonlyMap<any, infer P> }
+  ? ProviderId<Exclude<P, { linkOnly: true }>>
+  : ProviderIds<T>
 
-export type ProfileName<T, P extends string> = T extends { profiles: infer R }
-  ? P extends keyof R
-    ? keyof R[P]
-    : never
-  : never
-
-export interface ImpersonationConfig {
-  enabled: boolean
-  /** Roles that can impersonate others. Defaults to adminRoles from roles config. */
-  allowedRoles?: string[]
-  /** Roles that cannot be impersonated. Defaults to adminRoles from roles config. */
-  cannotImpersonate?: string[]
-  /** Maximum impersonation duration in seconds. Defaults to 3600 (1 hour). */
-  maxTTL?: number
-  /**
-   * Hook called when impersonation starts.
-   * Use this to log impersonation events.
-   */
-  onImpersonate?: (context: {
-    adminUserId: string
-    targetUserId: string
-    reason?: string
-    timestamp: number
-  }) => void | Promise<void>
+export interface LinkingPolicy {
+  /** Auto-link only if both the provider and the existing user have verified the same email. Defaults to true. */
+  byVerifiedEmail?: boolean
+  /** Allow explicit links between accounts with different email addresses. Defaults to true. */
+  allowDifferentEmails?: boolean
+  /** Overwrite name and image on explicit links instead of only filling missing fields. Defaults to false. */
+  updateUserInfoOnLink?: boolean
 }
 
-type ResolvedImpersonationConfig = Required<Pick<ImpersonationConfig, 'enabled' | 'allowedRoles' | 'cannotImpersonate' | 'maxTTL'>> & Pick<ImpersonationConfig, 'onImpersonate'>
-
-export interface StartImpersonationOptions {
-  /** Session duration in seconds (capped by maxTTL). */
-  ttl?: number
-  /** Reason for impersonation, passed to onImpersonate hook. */
-  reason?: string
-}
-
-export interface ImpersonationResult {
-  /** The impersonation session JWT. */
-  token: string
-  /** Set-Cookie header for the impersonation session. */
-  cookie: string
-  /** Set-Cookie header for stashing the admin's original session. */
-  originalCookie: string
-  /** The maxAge in seconds. */
-  maxAge: number
-}
-
-export interface EndImpersonationResult {
-  /** The restored admin session token. */
-  token: string
-  /** Set-Cookie header for restoring the admin session. */
-  cookie: string
-  /** Array of Set-Cookie headers to clear the stash cookie. */
-  clearCookies: string[]
-}
-
-export interface CreateAuthOptions<TProviders extends AuthProvider[]> {
+export interface CreateAuthOptions<TProviders extends AuthProvider[], TPlugins extends readonly AnyPlugin[] = []> {
   /** The database adapter to use for storing users and accounts. */
   adapter: Adapter
+  /** Make the ID for a new user. Defaults to `crypto.randomUUID()`. The ID must fit your user ID column. */
+  generateUserId?: () => string
   /** Authentication providers to support. */
   providers: TProviders
+  /** Server plugins, in dependency order. */
+  plugins?: TPlugins
   /** Base path for authentication routes (defaults to '/api/auth'). */
   basePath?: string
+  /** Public HTTP(S) origin plus an optional deployment prefix, before basePath. Required for email outside development. */
+  baseURL?: string
+  /** Allow local development behavior, such as email links built from the request URL. Defaults to true in a development build. */
+  development?: boolean
   /** Session management options */
   session?: {
+    /** Default lifetime in seconds (7 days). Use 0 for sessions that do not expire. */
+    ttl?: number
     /** Strategy to use for sessions: 'auto' (default), 'cookie', or 'token'. */
     strategy?: 'auto' | 'cookie' | 'token'
+    /**
+     * How `GET /session` and framework middleware refresh sessions. Defaults to `{ threshold: 0.5 }`, halfway through the
+     * session's lifetime. `false` turns refresh off.
+     */
+    refresh?: false | RefreshSessionOptions
   }
   /** Configuration for JWT signing and verification. */
   jwt?: {
-    /** Signing algorithm: 'ES256' (default) or 'HS256'. */
+    /** Signing algorithm: 'HS256' (default) or 'ES256'. */
     algorithm?: 'ES256' | 'HS256'
-    /** Secret for HS256 or base64url-encoded private key for ES256 (overrides AUTH_SECRET). */
-    secret?: string
+    /**
+     * Strong random string of at least 32 bytes (HS256), or a base64url-encoded
+     * PKCS#8 P-256 private key (ES256). For rotation, pass [current, ...previous].
+     */
+    secret?: string | readonly string[]
     /** Issuer claim (iss) for JWTs. */
     iss?: string
     /** Audience claim (aud) for JWTs. */
     aud?: string
-    /** Default time-to-live in seconds for JWTs (defaults to 1 day). */
-    ttl?: number
   }
-  /** Custom options for session cookies. */
+  /** Cookie options. SameSite=None requires a nonempty `trustedOrigins` list. */
   cookies?: Partial<SerializeOptions>
+  hooks?: AuthHooks
   /**
-   * Hook that fires right after provider.validateCallback() returns tokens,
-   * but before any user lookup/link/create logic. Return { handled: true, response }
-   * to short-circuit the default flow and send a custom response.
+   * Full origins trusted besides the app's own, such as `https://app.example.com`,
+   * `https://app.example.com:8443`, `http://tauri.localhost` or `tauri://localhost`.
+   * Trusted origins pass the origin check on POST requests, are accepted as redirect targets,
+   * and receive CORS headers. The app's own origin (from baseURL, or the request when unset) is
+   * always trusted, as are `http://localhost`, `http://127.0.0.1` and `http://[::1]` on any
+   * port in development. Outside development, plain HTTP is only allowed for `http://tauri.localhost`.
    */
-  onOAuthExchange?: (context: {
-    request: Request
-    providerId: string
-    state: string
-    code: string
-    codeVerifier: string
-    callbackUri?: string | null
-    redirectTo: string
-    cookies: Cookies
-    providerUser: AuthUser
-    tokens: OAuth2Tokens
-    isLinking: boolean
-    sessionUserId?: string
-  }) => Promise<{ handled: true, response: Response } | { handled: false }>
-  /** Map/override the provider's profile right after token exchange. */
-  mapExternalProfile?: (context: {
-    request: Request
-    providerId: string
-    providerUser: AuthUser
-    tokens: OAuth2Tokens
-    isLinking: boolean
-  }) => Promise<AuthUser | Partial<AuthUser> | null | undefined>
-  /** Gate the link action just before persisting an account. */
-  onBeforeLinkAccount?: (context: {
-    request: Request
-    providerId: string
-    userId: string
-    providerUser: AuthUser
-    tokens: OAuth2Tokens
-  }) => Promise<{ allow: true } | { allow: false, response?: Response }>
-  /** Observe or augment after link/update tokens. */
-  onAfterLinkAccount?: (context: {
-    request: Request
-    providerId: string
-    userId: string
-    providerUser: AuthUser
-    tokens: OAuth2Tokens
-    action: 'link' | 'update'
-  }) => Promise<void>
-  /** Trusted hosts for CSRF protection: 'all' or array of hostnames (defaults to []). */
-  trustHosts?: 'all' | string[]
-  /** Account linking behavior: 'verifiedEmail' (default), 'always', or false. */
-  autoLink?: 'verifiedEmail' | 'always' | false
-  /** Allow linking providers whose primary emails differ from the user's current primary email. Defaults to true. */
-  allowDifferentEmails?: boolean
-  /** When linking a new provider, update missing user info (name/image/emailVerified) from provider profile. Defaults to false. */
-  updateUserInfoOnLink?: boolean
-  /** Optional configuration for role-based access control. */
-  roles?: {
-    /** Default role for newly created users. */
-    defaultRole?: string
-    /** Dynamically resolve the role at the moment of user creation. Return undefined to fall back to defaultRole. */
-    resolveOnCreate?: (context: { providerId: string, profile: any, request: Request }) => string | undefined
-    /** Roles that are considered admin-like for helper predicates and `session.user.isAdmin`. */
-    adminRoles?: string[]
-    /** Users that are always treated as admin for helper predicates and `session.user.isAdmin`. */
-    adminUserIds?: string[]
+  trustedOrigins?: string[]
+  /** Additional schemes allowed for redirects, e.g. ['myapp:'] for Tauri deep links. */
+  redirectSchemes?: readonly string[]
+  /**
+   * Accept redirects to `http://127.0.0.1:<port>` and `http://[::1]:<port>` on any port, for desktop and command-line
+   * apps that wait for the sign-in on a local port. Defaults to false.
+   */
+  allowLoopbackRedirects?: boolean
+  linking?: LinkingPolicy & {
+    /** Configured providers that cannot be unlinked once linked. Does not require enrollment. */
+    preventUnlink?: readonly ProviderId<NoInfer<TProviders[number]>>[]
   }
-  /**
-   * CORS configuration. When true (default): request Origin & allow credentials
-   * When false, CORS headers are not added at all.
-   * Provide an object to fine-tune behaviour.
-   */
-  cors?: true | false | {
-    /**
-     * Allowed origins.
-     * - 'all' (default) allows any origin (reflected when credentials enabled),
-     * - 'trust' reuses the createAuth trustHosts list
-     * - specify an explicit array of full origins (e.g. https://app.example.com)
-     *   or hostnames (e.g. app.example.com).
-     * When array contains '*', it's treated as 'all'.
-     */
-    allowedOrigins?: 'all' | 'trust' | string[]
-    /** Whether to send Access-Control-Allow-Credentials (defaults to true). */
-    allowCredentials?: boolean
-    /** Allowed headers (defaults to ['Content-Type','Authorization','Cookie']). */
-    allowedHeaders?: string[]
-    /** Allowed methods (defaults to ['GET','POST','OPTIONS']). */
-    allowedMethods?: string[]
-    /** Exposed headers (optional). */
-    exposeHeaders?: string[]
-    /** Preflight max age in seconds (optional). */
-    maxAge?: number
-  }
-  /**
-   * Named, server-defined profiles that group provider specific settings.
-   * Clients can reference a profile by name (e.g. signIn('github', { profile: 'myprofile' })).
-   */
-  profiles?: ProfilesConfig<TProviders>
-  /**
-   * Custom error handler. Return a Response to override default behavior.
-   * Return undefined to use default handling (errorRedirect or HTML page).
-   *
-   * @example
-   * onError: ({ error, request }) => {
-   *   console.error('Auth error:', error.code, error.message)
-   *   if (error.code === 'CSRF_INVALID') {
-   *     return redirect('/login?error=session_expired')
-   *   }
-   * }
-   */
-  onError?: (context: {
-    error: GauError
-    request: Request
-  }) => Response | Promise<Response | undefined> | undefined
+  /** Send CORS headers, including credentials, to `trustedOrigins`. Defaults to true. */
+  cors?: boolean
   /**
    * URL to redirect user-facing errors to.
    * Error details passed as query params: ?code=...&message=...&status=...&redirect=...
@@ -218,33 +118,44 @@ export interface CreateAuthOptions<TProviders extends AuthProvider[]> {
    * errorRedirect: '/auth/error' // Your custom error page
    */
   errorRedirect?: string
-  /**
-   * User impersonation.
-   * When enabled, admins can impersonate other users for support/debugging.
-   */
-  impersonation?: ImpersonationConfig
+}
+
+export interface VerifyJWTOptions {
+  /** Issuer to use instead of `jwt.iss`. */
+  iss?: string
+  /** Audience to use instead of `jwt.aud`. */
+  aud?: string | string[]
+}
+
+export interface SignJWTOptions extends VerifyJWTOptions {
+  /** Subject claim. */
+  sub?: string
+  /** Lifetime in seconds. Without it, the token has no expiry. */
+  ttl?: number
 }
 
 export interface IssueSessionOptions {
   /** Custom claims to include in the session JWT. */
   data?: Record<string, unknown>
-  /** Time-to-live in seconds (defaults to auth's configured jwt.ttl). */
+  /** Time-to-live in seconds (defaults to session.ttl). Use 0 for no expiry. */
   ttl?: number
 }
 
 export interface IssueSessionResult {
   /** The raw JWT session token (for Bearer auth or storage). */
   token: string
-  /** The serialized Set-Cookie header value (for web apps). */
+  /** The session cookie's Set-Cookie header value. */
   cookie: string
+  /** Every Set-Cookie header value to send to a browser, including the session cookie. */
+  cookies: string[]
   /** The cookie name used by gau. */
   cookieName: string
-  /** The maxAge in seconds. */
+  /** The cookie's Max-Age in seconds. A session without expiry uses 400 days, the longest browsers keep a cookie. */
   maxAge: number
 }
 
 export interface RefreshSessionOptions {
-  /** Override the default TTL for the new token. */
+  /** Override the original lifetime for the new token. */
   ttl?: number
   /**
    * Only refresh if past this fraction of TTL (0-1).
@@ -263,23 +174,46 @@ export interface RefreshSessionResult extends IssueSessionResult {
   source: 'cookie' | 'bearer' | 'token'
 }
 
-export type Auth<TProviders extends AuthProvider[] = AuthProvider[]> = Adapter & {
-  providerMap: Map<ProviderId<TProviders[number]>, TProviders[number]>
-  basePath: string
-  cookieOptions: SerializeOptions
-  jwt: { ttl: number }
-  hashVerification: (value: string) => Promise<string>
-  onOAuthExchange?: CreateAuthOptions<TProviders>['onOAuthExchange']
-  mapExternalProfile?: CreateAuthOptions<TProviders>['mapExternalProfile']
-  onBeforeLinkAccount?: CreateAuthOptions<TProviders>['onBeforeLinkAccount']
-  onAfterLinkAccount?: CreateAuthOptions<TProviders>['onAfterLinkAccount']
-  signJWT: <U extends Record<string, unknown>>(payload: U, customOptions?: Partial<SignOptions>) => Promise<string>
-  verifyJWT: <U = Record<string, unknown>>(token: string, customOptions?: Partial<VerifyOptions>) => Promise<U | null>
-  createSession: (userId: string, data?: Record<string, unknown>, ttl?: number) => Promise<string>
-  validateSession: (token: string) => Promise<GauServerSession | null>
+export type Auth<
+  TProviders extends AuthProvider[] = AuthProvider[],
+  TPlugins extends readonly AnyPlugin[] = readonly AnyPlugin[],
+> = CoreAuth<TProviders, TPlugins> & PluginsApi<TPlugins>
+
+type Resolved<T> = T extends (...args: any[]) => unknown ? T : {
+  readonly [K in keyof T]: K extends '$types' ? T[K] : Resolved<T[K]>
+}
+
+type CoreAuth<TProviders extends AuthProvider[], TPlugins extends readonly AnyPlugin[]> = {
+  readonly adapter: Adapter
+  /** Unlink the user's account for a provider. Throws a GauError if `linking.preventUnlink` lists it or it's their last login. */
+  unlinkAccount(userId: string, providerId: ProviderId<TProviders[number]> | (string & {})): Promise<void>
+  readonly providerMap: ReadonlyMap<ProviderId<TProviders[number]>, Resolved<TProviders[number]>>
+  readonly plugins: Resolved<TPlugins>
+  readonly basePath: string
+  readonly baseURL?: string
+  readonly cookieOptions: Readonly<SerializeOptions>
+  readonly session: {
+    readonly ttl: number
+    readonly strategy: 'auto' | 'cookie' | 'token'
+    readonly refresh: false | Readonly<RefreshSessionOptions & { threshold: number }>
+  }
+  /** Public verification keys, available only with ES256. */
+  getJWKS?: () => Promise<JSONWebKeySet>
+  readonly hooks: Readonly<AuthHooks>
+  /**
+   * Sign an application JWT with a key derived from the secret, separate from session keys. Only verifyJWT on an
+   * instance with the same secret can verify it.
+   */
+  signJWT: <U extends Record<string, unknown>>(payload: U, options?: SignJWTOptions) => Promise<string>
+  /** Verify a JWT made by signJWT. Returns null for session tokens; use validateSession for those. */
+  verifyJWT: <U = Record<string, unknown>>(token: string, options?: VerifyJWTOptions) => Promise<U | null>
+  validateSession: (token: string) => Promise<GauServerSession<PluginsClaims<TPlugins>, PluginsUser<TPlugins>> | null>
+  /** Invalidate all sessions for a user. Returns false if the user doesn't exist. */
+  revokeSessions: (userId: string) => Promise<boolean>
   /**
    * Issue a session for a user, returning both the token and a Set-Cookie header.
    * Useful for guest login, invite redemption, admin impersonation, etc.
+   * Throws a `USER_NOT_FOUND` GauError if the user doesn't exist.
    */
   issueSession: (userId: string, options?: IssueSessionOptions) => Promise<IssueSessionResult>
   /**
@@ -287,7 +221,7 @@ export type Auth<TProviders extends AuthProvider[] = AuthProvider[]> = Adapter &
    * Preserves custom claims from the original token.
    *
    * @param tokenOrRequest - The existing session token, or a Request to extract the token from
-   * @param options.ttl - Override the default TTL for the new token
+   * @param options.ttl - Override the original lifetime for the new token
    * @param options.threshold - Only refresh if past this fraction of TTL (0-1).
    *   When set, returns null if below threshold.
    *   Example: 0.5 means only refresh if session is past 50% of its lifetime.
@@ -295,215 +229,278 @@ export type Auth<TProviders extends AuthProvider[] = AuthProvider[]> = Adapter &
    */
   refreshSession: (tokenOrRequest: string | Request, options?: RefreshSessionOptions) => Promise<RefreshSessionResult | null>
   /**
-   * Get a valid access token for a linked provider. If the stored token is expired and a refresh token exists,
-   * this will refresh it using the provider's refreshAccessToken and persist rotated tokens.
+   * Get a valid access token for a linked provider. A token that expires within 60 seconds is refreshed first when the
+   * provider supports it, and rotated tokens are saved. Concurrent calls for the same user and provider share one refresh.
+   * Returns null when the user has no usable token.
    */
-  getAccessToken: (userId: string, providerId: string) => Promise<{ accessToken: string, expiresAt?: number | null } | null>
-  /**
-   * Start impersonating a target user.
-   * Requires impersonation to be enabled and the admin user to have appropriate permissions.
-   *
-   * @param adminUserId - The ID of the user initiating impersonation (must have allowed role)
-   * @param targetUserId - The ID of the user to impersonate
-   * @param options - Optional configuration for the impersonation session
-   * @returns ImpersonationResult with tokens and cookies, or null if impersonation is not allowed
-   */
-  startImpersonation: (adminUserId: string, targetUserId: string, options?: StartImpersonationOptions) => Promise<ImpersonationResult | null>
-  /**
-   * End an active impersonation session and restore the admin's original session.
-   * Extracts the stashed session from the request cookies.
-   *
-   * @param request - The request containing the stashed session cookie
-   * @returns EndImpersonationResult with restored session, or null if no stash found
-   */
-  endImpersonation: (request: Request) => Promise<EndImpersonationResult | null>
-  trustHosts: 'all' | string[]
-  autoLink: 'verifiedEmail' | 'always' | false
-  allowDifferentEmails: boolean
-  updateUserInfoOnLink: boolean
-  sessionStrategy: 'auto' | 'cookie' | 'token'
-  development: boolean
-  roles: {
-    defaultRole: string
-    resolveOnCreate?: (context: { providerId: string, profile: any, request: Request }) => string | undefined
-    adminRoles: string[]
-    adminUserIds: string[]
-  }
-  cors: false | {
-    allowedOrigins: 'all' | 'trust' | string[]
-    allowCredentials: boolean
-    allowedHeaders: string[]
-    allowedMethods: string[]
-    exposeHeaders?: string[]
-    maxAge?: number
-  }
-  profiles: ResolvedProfiles<TProviders>
-  onError?: CreateAuthOptions<TProviders>['onError']
-  errorRedirect?: string
-  impersonation: ImpersonationConfig | null
+  getAccessToken(userId: string, providerId: ProviderId<TProviders[number]>): Promise<{ accessToken: string, expiresAt: number | null } | null>
+  readonly trustedOrigins: readonly string[]
+  readonly redirectSchemes: readonly string[]
+  readonly allowLoopbackRedirects: boolean
+  readonly linking: Readonly<Required<LinkingPolicy> & { preventUnlink: readonly string[] }>
+  readonly development: boolean
+  readonly cors: boolean
+  readonly errorRedirect?: string
 }
 
-export interface ProfileDefinition {
-  scopes?: string[]
-  redirectUri?: string
-  /** When true, this profile can only be linked to an existing session; standalone sign-in is disabled. */
-  linkOnly?: boolean
-  /** Additional provider-specific authorization params. */
-  params?: Record<string, string>
+const requiredAdapterMembers = ['verification', 'createUserWithAccount', 'commitSignIn', 'unlinkAccount', 'rotateAccount', 'incrementSessionVersion'] as const
+
+const SESSION_TYPE = 'gau:session'
+/** Cookie Max-Age for sessions without expiry: 400 days, the longest browsers keep a cookie. */
+const NO_EXPIRY_MAX_AGE = 400 * 24 * 60 * 60
+const CUSTOM_TYPE = 'gau:custom'
+/** Refresh access tokens this many seconds before they expire. */
+const ACCESS_TOKEN_REFRESH_MARGIN = 60
+
+interface SessionClaims extends Record<string, unknown> {
+  sub: string
+  iat: number
+  exp?: number
 }
 
-type ProviderIdOfArray<TProviders extends AuthProvider[]> = ProviderId<TProviders[number]>
-type ProviderConfigFor<TProviders extends AuthProvider[], K extends string>
-  = Extract<TProviders[number], OAuthProvider<K, any>> extends OAuthProvider<any, infer C> ? C : OAuthProviderConfig
+function isTTL(ttl: unknown): ttl is number {
+  return Number.isSafeInteger(ttl) && (ttl as number) >= 0
+}
 
-export type ProfilesConfig<TProviders extends AuthProvider[]> = Partial<{
-  [K in ProviderIdOfArray<TProviders>]: Record<string, ProfileDefinition & ProviderProfileOverrides<ProviderConfigFor<TProviders, K>>>
-}>
-export type ResolvedProfiles<TProviders extends AuthProvider[]> = ProfilesConfig<TProviders>
+function checkTTL(ttl: unknown): void {
+  if (!isTTL(ttl))
+    throw new TypeError('ttl must be a whole number of seconds, or 0 for no expiry.')
+}
 
-export function createAuth<const TProviders extends AuthProvider[]>({
+function resolveSessionRefresh(refresh: false | RefreshSessionOptions = {}): Auth['session']['refresh'] {
+  if (refresh === false)
+    return false
+  if (!refresh || typeof refresh !== 'object')
+    throw new GauConfigError('session.refresh must be false or an object.')
+  const { threshold = 0.5, ttl } = refresh
+  if (typeof threshold !== 'number' || !(threshold >= 0 && threshold < 1))
+    throw new GauConfigError('session.refresh.threshold must be a number from 0 up to, but not including, 1.')
+  if (ttl !== undefined && !isTTL(ttl))
+    throw new GauConfigError('session.refresh.ttl must be a whole number of seconds, or 0 for no expiry.')
+  return ttl === undefined ? { threshold } : { threshold, ttl }
+}
+
+function validatePlugins(plugins: readonly AnyPlugin[], providers: ReadonlyMap<string, AuthProvider>): void {
+  const seen = new Set<string>()
+  for (const { id, requires = [], routes = [] } of plugins) {
+    if (!/^[a-z][a-zA-Z0-9]*$/.test(id)) throw new GauConfigError(`Plugin "${id}" must have a camelCase ID.`)
+    if (seen.has(id)) throw new GauConfigError(`Plugin "${id}" is configured more than once.`)
+    if (providers.has(id)) throw new GauConfigError(`Plugin "${id}" conflicts with a configured provider.`)
+    if (RESERVED_AUTH_SEGMENTS.includes(id)) throw new GauConfigError(`Plugin "${id}" uses a reserved route segment.`)
+    for (const dependency of requires) {
+      if (!seen.has(dependency))
+        throw new GauConfigError(`Plugin "${id}" requires "${dependency}" to appear earlier in plugins.`)
+    }
+    seen.add(id)
+    const routeKeys = new Set<string>()
+    for (const { method, path } of routes) {
+      if (!/^(\/[a-z0-9][a-z0-9-]*)+$/.test(path))
+        throw new GauConfigError(
+          `Plugin "${id}" has an invalid route path "${path}". Use a lowercase path without parameters.`,
+        )
+      const key = `${method} ${path}`
+      if (routeKeys.has(key)) throw new GauConfigError(`Plugin "${id}" defines route "${key}" more than once.`)
+      routeKeys.add(key)
+    }
+  }
+}
+
+// Without a bundler, esm-env reports development for every NODE_ENV except production, including "staging".
+function isDevelopmentBuild(): boolean {
+  const nodeEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NODE_ENV
+  return !!DEV && (nodeEnv === undefined || nodeEnv === 'development')
+}
+
+export function createAuth<const TProviders extends AuthProvider[], const TPlugins extends readonly AnyPlugin[] = []>({
   adapter,
+  generateUserId = () => crypto.randomUUID(),
   providers,
+  plugins = [] as unknown as TPlugins,
   basePath = '/api/auth',
+  baseURL,
+  development = isDevelopmentBuild(),
   jwt: jwtConfig = {},
   session: sessionConfig = {},
   cookies: cookieConfig = {},
-  onOAuthExchange,
-  mapExternalProfile,
-  onBeforeLinkAccount,
-  onAfterLinkAccount,
-  trustHosts = [],
-  autoLink = 'verifiedEmail',
-  allowDifferentEmails = true,
-  updateUserInfoOnLink = false,
-  roles: rolesConfig = {},
+  hooks = {},
+  trustedOrigins: trustedOriginsConfig = [],
+  redirectSchemes = [],
+  allowLoopbackRedirects = false,
+  linking = {},
   cors = true,
-  profiles: profilesConfig,
-  onError,
   errorRedirect,
-  impersonation: impersonationConfig,
-}: CreateAuthOptions<TProviders>): Auth<TProviders> {
-  const { algorithm = 'ES256', secret, iss, aud, ttl: defaultTTL = 3600 * 24 * 7 } = jwtConfig
-  const cookieOptions = { ...DEFAULT_COOKIE_SERIALIZE_OPTIONS, ...cookieConfig }
+}: CreateAuthOptions<TProviders, TPlugins>): Auth<TProviders, TPlugins> {
+  const { algorithm = 'HS256', secret, iss, aud } = jwtConfig
+  const { ttl: defaultTTL = 3600 * 24 * 7 } = sessionConfig
+  if (!isTTL(defaultTTL))
+    throw new GauConfigError('session.ttl must be a whole number of seconds, or 0 for no expiry.')
+  const cookieOptions = { ...DEFAULT_COOKIE_SERIALIZE_OPTIONS, ...cookieConfig, secure: cookieConfig.secure }
 
   const sessionStrategy: 'auto' | 'cookie' | 'token' = sessionConfig.strategy ?? 'auto'
+  if (!['auto', 'cookie', 'token'].includes(sessionStrategy))
+    throw new GauConfigError('session.strategy must be auto, cookie or token.')
+  const sessionRefresh = resolveSessionRefresh(sessionConfig.refresh)
 
-  if (algorithm === 'ES256' && secret !== undefined && typeof secret !== 'string')
-    throw new AuthError('For ES256, the secret option must be a string.')
-
-  const providerMap = new Map(providers.map(p => [p.id, p]))
-  if (providers.some(isEmailProvider) && (!adapter.verification || !secret))
-    throw new AuthError('Email requires verification storage and a JWT secret.')
-  if (providers.some(provider => !isEmailProvider(provider) && provider.requiresNonce) && !adapter.verification)
-    throw new AuthError('OIDC sign-in requires atomic verification storage.')
-  if (providerMap.size !== providers.length)
-    throw new AuthError('Provider IDs must be unique.')
+  const publicURL = baseURL === undefined ? undefined : parseBaseURL(baseURL)
+  for (const provider of providers) {
+    if (!/^[a-zA-Z0-9_~-][a-zA-Z0-9._~-]*$/.test(provider.id))
+      throw new GauConfigError('Provider IDs must be safe URL path segments.')
+    if (provider.kind === 'email') continue
+    if (RESERVED_AUTH_SEGMENTS.includes(provider.id))
+      throw new GauConfigError(`Provider "${provider.id}" uses a reserved route segment.`)
+  }
+  const providerMap = new Map(providers.map((p) => [p.id, p]))
+  const email = providers.find(isEmailProvider)
+  if (email) {
+    if (!publicURL && !development)
+      throw new GauConfigError(
+        'Set baseURL to your public HTTP(S) URL in createAuth() when using email outside development.',
+      )
+    const { getClientAddress, total } = email.config.rateLimit ?? {}
+    if (!getClientAddress && !total && !development)
+      throw new GauConfigError(
+        'Set rateLimit.getClientAddress in Email() to limit emails per visitor, or rateLimit.total to limit them for the whole app.',
+      )
+  }
+  const missing = requiredAdapterMembers.filter((member) => !adapter[member])
+  if (providers.length && missing.length)
+    throw new GauConfigError(`The adapter must implement ${missing.join(', ')}.`)
+  const hasSecret = !!secret?.length
+  if (providers.length && !hasSecret) throw new GauConfigError('Set jwt.secret in createAuth().')
+  if (providerMap.size !== providers.length) throw new GauConfigError('Provider IDs must be unique.')
+  const { preventUnlink = [] } = linking
+  if (preventUnlink.some((id) => !providerMap.has(id)))
+    throw new GauConfigError('linking.preventUnlink must contain only configured provider IDs.')
+  const requiredProviderIds = new Set<string>(preventUnlink)
+  const signing = prepareJWT(secret, algorithm)
+  const applicationSigning = signing.hmacRing(CUSTOM_TYPE)
+  const claims = { iss, aud }
 
   let verificationKey: Promise<CryptoKey> | undefined
   async function hashVerification(value: string): Promise<string> {
-    if (!secret)
-      throw new AuthError('Email requires a JWT secret.')
-    verificationKey ??= crypto.subtle.importKey('raw',
-      (typeof secret === 'string' ? new TextEncoder().encode(secret) : secret) as BufferSource,
-      { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
-    const result = await crypto.subtle.sign('HMAC', await verificationKey, new TextEncoder().encode(`gau:email:${value}`))
-    return Array.from(new Uint8Array(result), byte => byte.toString(16).padStart(2, '0')).join('')
+    verificationKey ??= signing.deriveKey('gau:email')
+    return hex(await crypto.subtle.sign('HMAC', await verificationKey, new TextEncoder().encode(value)))
   }
 
-  const resolvedCors: Auth['cors'] = cors === false
-    ? false
-    : {
-        allowedOrigins: (cors === true ? 'all' : cors.allowedOrigins) ?? 'all',
-        allowCredentials: (cors === true ? true : cors.allowCredentials) ?? true,
-        allowedHeaders: (cors === true ? undefined : cors.allowedHeaders) ?? ['Content-Type', 'Authorization', 'Cookie'],
-        allowedMethods: (cors === true ? undefined : cors.allowedMethods) ?? ['GET', 'POST', 'OPTIONS'],
-        exposeHeaders: cors === true ? undefined : cors.exposeHeaders,
-        maxAge: cors === true ? undefined : cors.maxAge,
+  const trustedOrigins = resolveTrustedOrigins(trustedOriginsConfig, development)
+  if (cookiePolicy({ cookieOptions, development: false }).sameSite === 'none' && (!cors || !trustedOrigins.length))
+    throw new GauConfigError("cookies.sameSite: 'none' requires CORS and a nonempty trustedOrigins list.")
+
+  validatePlugins(plugins, providerMap)
+
+  const pluginKit: PluginKit = {
+    mintSession,
+    signer(purpose) {
+      if (!hasSecret) throw new GauConfigError(`Plugin signer "${purpose}" requires jwt.secret.`)
+      const ring = signing.hmacRing(purpose)
+      return {
+        sign: payload => ring.sign({ ...payload, ...claims, typ: purpose }, claims),
+        async verify<T extends Record<string, unknown>>(token: string) {
+          const payload = await ring.verify<T & { typ: string }>(token, claims)
+          return payload?.typ === purpose ? payload : null
+        },
       }
-
-  const resolvedProfiles = (profilesConfig ?? {}) as ResolvedProfiles<TProviders>
-  const resolvedRoles = {
-    defaultRole: rolesConfig.defaultRole ?? 'user',
-    resolveOnCreate: rolesConfig.resolveOnCreate,
-    adminRoles: rolesConfig.adminRoles ?? ['admin'],
-    adminUserIds: rolesConfig.adminUserIds ?? [],
+    },
   }
 
-  const resolvedImpersonation: ResolvedImpersonationConfig | null = impersonationConfig?.enabled
-    ? {
-        enabled: true,
-        allowedRoles: impersonationConfig.allowedRoles ?? resolvedRoles.adminRoles,
-        cannotImpersonate: impersonationConfig.cannotImpersonate ?? resolvedRoles.adminRoles,
-        maxTTL: impersonationConfig.maxTTL ?? 3600,
-        onImpersonate: impersonationConfig.onImpersonate,
+  async function signJWT<U extends Record<string, unknown>>(
+    payload: U,
+    { iss = claims.iss, aud = claims.aud, sub, ttl }: SignJWTOptions = {},
+  ): Promise<string> {
+    return applicationSigning.sign({ ...payload, typ: CUSTOM_TYPE }, { iss, aud, sub, ttl })
+  }
+
+  async function verifyJWT<U = Record<string, unknown>>(
+    token: string,
+    { iss = claims.iss, aud = claims.aud }: VerifyJWTOptions = {},
+  ): Promise<U | null> {
+    const payload = await applicationSigning.verify<Record<string, unknown>>(token, { iss, aud })
+    return payload?.typ === CUSTOM_TYPE ? (payload as U) : null
+  }
+
+  function pluginExpiry(data: Readonly<Record<string, unknown>>): number {
+    let earliest = Infinity
+    for (const plugin of plugins) {
+      try {
+        const cap = plugin.session?.maxExpiry?.(data)
+        if (cap === undefined) continue
+        if (!Number.isFinite(cap))
+          throw new TypeError('Expected a finite expiry timestamp.')
+        earliest = Math.min(earliest, cap)
       }
-    : null
-
-  function buildSignOptions(custom: Partial<SignOptions> = {}): SignOptions {
-    const base = { ttl: custom.ttl, iss: custom.iss ?? iss, aud: custom.aud ?? aud, sub: custom.sub }
-    if (algorithm === 'HS256') {
-      return { algorithm, secret: custom.secret ?? secret, ...base }
+      catch (cause) {
+        throw new GauError(ErrorCodes.INTERNAL_ERROR, { cause })
+      }
     }
-    else {
-      if (custom.secret !== undefined && typeof custom.secret !== 'string')
-        throw new AuthError('For ES256, the secret option must be a string.')
-      const esSecret = custom.secret ?? secret
-      return { algorithm, privateKey: custom.privateKey, secret: esSecret, ...base }
-    }
+    return earliest
   }
 
-  function buildVerifyOptions(custom: Partial<VerifyOptions> = {}): VerifyOptions {
-    const base = { iss: custom.iss ?? iss, aud: custom.aud ?? aud }
-    if (algorithm === 'HS256') {
-      return { algorithm, secret: custom.secret ?? secret, ...base }
-    }
-    else {
-      if (custom.secret !== undefined && typeof custom.secret !== 'string')
-        throw new AuthError('For ES256, the secret option must be a string.')
-      const esSecret = custom.secret ?? secret
-      return { algorithm, publicKey: custom.publicKey, secret: esSecret, ...base }
-    }
-  }
-
-  async function signJWT<U extends Record<string, unknown>>(payload: U, customOptions: Partial<SignOptions> = {}): Promise<string> {
-    return sign(payload, buildSignOptions(customOptions))
-  }
-
-  async function verifyJWT<U = Record<string, unknown>>(token: string, customOptions: Partial<VerifyOptions> = {}): Promise<U | null> {
-    const options = buildVerifyOptions(customOptions)
+  /** A failed check says nothing about the session, so it must not look like an invalid one. */
+  async function checkSession<T>(check: () => Promise<T>): Promise<T> {
     try {
-      return await verify<U>(token, options)
+      return await check()
+    } catch (cause) {
+      throw new GauError(ErrorCodes.SESSION_VALIDATION_FAILED, { cause })
     }
-    catch {
+  }
+
+  async function readSessionClaims(token: string): Promise<SessionClaims | null> {
+    const payload = await signing.verify<SessionClaims>(token, claims)
+    if (
+      payload?.typ !== SESSION_TYPE ||
+      typeof payload.sub !== 'string' ||
+      !payload.sub ||
+      !Number.isFinite(payload.iat)
+    )
       return null
-    }
+    return pluginExpiry(payload) > Math.floor(Date.now() / 1000) ? payload : null
   }
 
-  async function createSession(userId: string, data: Record<string, unknown> = {}, ttl = defaultTTL): Promise<string> {
-    const payload = { sub: userId, ...data }
-    return signJWT(payload, { ttl })
+  async function mintSession({ id, sessionVersion }: Pick<User, 'id' | 'sessionVersion'>, { data = {}, ttl = defaultTTL }: IssueSessionOptions = {}) {
+    checkTTL(ttl)
+    const iat = Math.floor(Date.now() / 1000)
+    const deadline = Math.min(ttl > 0 ? iat + ttl : Infinity, pluginExpiry(data))
+    const exp = deadline === Infinity ? undefined : deadline
+    const maxAge = exp === undefined ? NO_EXPIRY_MAX_AGE : Math.max(0, exp - iat)
+    const token = await signing.sign({
+      ...data, typ: SESSION_TYPE, sub: id, sessionVersion, iat, exp, iss, aud,
+    }, claims)
+    return { token, maxAge }
   }
 
-  async function issueSession(userId: string, options: IssueSessionOptions = {}): Promise<IssueSessionResult> {
-    const { data = {}, ttl = defaultTTL } = options
-    const token = await createSession(userId, data, ttl)
-
-    const cookieOpts: SerializeOptions = {
-      ...cookieOptions,
-      maxAge: ttl,
-    }
-
-    const cookie = stringifySetCookie({ ...cookieOpts, name: SESSION_COOKIE_NAME, value: token }, cookieOpts)
-
-    return {
-      token,
-      cookie,
-      cookieName: SESSION_COOKIE_NAME,
-      maxAge: ttl,
-    }
+  async function issueForVersion(userId: string, version: User['sessionVersion'], data: Record<string, unknown>, ttl: number): Promise<IssueSessionResult> {
+    const { token, maxAge } = await mintSession({ id: userId, sessionVersion: version }, { data, ttl })
+    const name = cookieName(auth, 'session')
+    const options = cookiePolicy(auth, 'session')
+    const cookie = stringifySetCookie({ ...options, name, value: token, maxAge }, options)
+    return { token, maxAge, cookieName: name, cookie, cookies: [cookie] }
   }
 
-  async function refreshSession(tokenOrRequest: string | Request, options: RefreshSessionOptions = {}): Promise<RefreshSessionResult | null> {
+  async function issueSession(userId: string, { data = {}, ttl = defaultTTL }: IssueSessionOptions = {}): Promise<IssueSessionResult> {
+    const user = await adapter.getUser(userId)
+    if (!user) throw new GauError(ErrorCodes.USER_NOT_FOUND)
+    const issued = await issueForVersion(userId, user.sessionVersion, data, ttl)
+    const epoch = new Cookies(new Map(), cookiePolicy(auth))
+    setSessionEpoch(auth, epoch)
+    return { ...issued, cookies: [issued.cookie, ...epoch.toArray()] }
+  }
+
+  async function revokeSessions(userId: string): Promise<boolean> {
+    return adapter.incrementSessionVersion(userId)
+  }
+
+  async function refreshSession(
+    tokenOrRequest: string | Request,
+    options: RefreshSessionOptions = {},
+  ): Promise<RefreshSessionResult | null> {
+    if (options.ttl !== undefined) checkTTL(options.ttl)
+    return checkSession(() => renewSession(tokenOrRequest, options))
+  }
+
+  async function renewSession(
+    tokenOrRequest: string | Request,
+    options: RefreshSessionOptions,
+  ): Promise<RefreshSessionResult | null> {
     let token: string | undefined
     let source: RefreshSessionResult['source']
 
@@ -512,45 +509,45 @@ export function createAuth<const TProviders extends AuthProvider[]>({
       source = 'token'
     }
     else {
-      const extracted = getSessionTokenFromRequest(tokenOrRequest)
+      const extracted = getSessionTokenFromRequest(tokenOrRequest, auth)
       if (!extracted.token || !extracted.source)
         return null
       token = extracted.token
       source = extracted.source
     }
 
-    const payload = await verifyJWT<{ sub: string, iat?: number } & Record<string, unknown>>(token)
-    if (!payload || !payload.sub)
+    const payload = await readSessionClaims(token)
+    if (!payload)
       return null
 
-    if (options.threshold != null && options.threshold > 0 && options.threshold < 1) {
-      const { iat } = payload
-      if (iat) {
-        const now = Math.floor(Date.now() / 1000)
-        const sessionAge = now - iat
-        const ttl = options.ttl ?? defaultTTL
-        const thresholdSeconds = ttl * options.threshold
-
-        if (sessionAge < thresholdSeconds)
-          return null
-      }
-    }
-
-    const user = await adapter.getUser(payload.sub)
-    if (!user)
+    const { iat, exp, sub, typ, sessionVersion, iss, aud, nbf, jti, ...customClaims } = payload
+    const lifetime = exp === undefined ? 0 : exp - iat
+    const ttl = options.ttl ?? lifetime
+    const { threshold } = options
+    if (threshold != null && ((exp === undefined && options.ttl == null)
+      || (threshold > 0 && threshold < 1 && Math.floor(Date.now() / 1000) - iat < (lifetime || ttl) * threshold)))
       return null
-    const { sub, iat, exp, iss, aud, nbf, jti, ...customClaims } = payload
 
-    const result = await issueSession(payload.sub, {
-      data: customClaims,
-      ttl: options.ttl,
-    })
+    const user = await adapter.getUser(sub)
+    if (!user || user.sessionVersion !== sessionVersion || !await verifyPluginSession(plugins, Object.freeze({ ...payload }), auth as Auth))
+      return null
+    const now = Math.floor(Date.now() / 1000)
+    if ((exp !== undefined && exp <= now) || pluginExpiry(payload) <= now) return null
 
+    if (source === 'cookie' && typeof tokenOrRequest !== 'string')
+      customClaims.refreshEpoch =
+        parseCookies(tokenOrRequest.headers.get('Cookie')).get(cookieName(auth, 'session-epoch')) ?? ''
+    // Use the verified snapshot so a concurrent revocation cannot mint a token at the new version.
+    const result = await issueForVersion(sub, user.sessionVersion, customClaims, ttl)
     return { ...result, source }
   }
 
-  async function validateSession(token: string): Promise<GauServerSession | null> {
-    const payload = await verifyJWT<{ sub: string } & Record<string, unknown>>(token)
+  function validateSession(token: string): Promise<GauServerSession<PluginsClaims<TPlugins>, PluginsUser<TPlugins>> | null> {
+    return checkSession(() => readSession(token))
+  }
+
+  async function readSession(token: string): Promise<GauServerSession<PluginsClaims<TPlugins>, PluginsUser<TPlugins>> | null> {
+    const payload = await readSessionClaims(token)
     if (!payload)
       return null
 
@@ -559,188 +556,140 @@ export function createAuth<const TProviders extends AuthProvider[]>({
       return null
 
     const { user, accounts } = userAndAccounts
-    const isAdmin = Boolean(
-      user
-      && (
-        (user.role && resolvedRoles.adminRoles.includes(user.role))
-        || (resolvedRoles.adminUserIds.length > 0 && resolvedRoles.adminUserIds.includes(user.id))
-      ),
-    )
-    const sessionUser = user ? { ...user, isAdmin } : null
+    if (user.sessionVersion !== payload.sessionVersion || !await verifyPluginSession(plugins, Object.freeze({ ...payload }), auth as Auth))
+      return null
+    const { id: _, ...session } = payload
+    return {
+      user: { ...user, ...pluginUserFields(plugins, user) },
+      session,
+      accounts,
+    } as unknown as GauServerSession<PluginsClaims<TPlugins>, PluginsUser<TPlugins>>
+  }
 
-    return { user: sessionUser, session: { id: token, ...payload }, accounts }
+  const accessTokenRequests = new Map<string, Promise<{ accessToken: string, expiresAt: number | null } | null>>()
+
+  async function linkedAccount(userId: string, providerId: string) {
+    const matches = (await adapter.getAccounts(userId)).filter(account => account.provider === providerId)
+    return matches.length === 1 && matches[0]?.userId === userId ? matches[0] : null
+  }
+
+  function usableToken(account: Account | null) {
+    if (!account?.accessToken || (account.expiresAt != null && !(account.expiresAt > Math.floor(Date.now() / 1000))))
+      return null
+    return { accessToken: account.accessToken, expiresAt: account.expiresAt ?? null }
   }
 
   async function getAccessToken(userId: string, providerId: string) {
     const provider = providerMap.get(providerId)
-    if (!provider || isEmailProvider(provider))
+    if (!provider || isEmailProvider(provider) || provider.kind === 'openid2')
       return null
+    const account = await linkedAccount(userId, providerId)
+    if (!account?.accessToken) return null
+    if (account.expiresAt == null || account.expiresAt > Math.floor(Date.now() / 1000) + ACCESS_TOKEN_REFRESH_MARGIN
+      || !account.refreshToken || !provider.refreshAccessToken)
+      return usableToken(account)
 
-    const accounts = await adapter.getAccounts(userId)
-    const account = accounts.find(a => a.provider === providerId)
-    if (!account || !account.accessToken)
-      return null
+    const key = JSON.stringify([userId, providerId, account.providerAccountId, account.accessToken, account.refreshToken, account.expiresAt])
+    let pending = accessTokenRequests.get(key)
+    if (!pending) {
+      pending = rotateToken(account, () => provider.refreshAccessToken!(account.refreshToken!))
+        .finally(() => accessTokenRequests.delete(key))
+      accessTokenRequests.set(key, pending)
+    }
+    const token = await pending
+    return token && { ...token }
+  }
 
-    const now = Math.floor(Date.now() / 1000)
-    const isExpired = typeof account.expiresAt === 'number' ? account.expiresAt <= now : false
-
-    if (!isExpired)
-      return { accessToken: account.accessToken, expiresAt: account.expiresAt ?? null }
-
-    if (!account.refreshToken || !provider.refreshAccessToken)
-      return null
-
+  async function rotateToken(account: Account, refresh: () => Promise<OAuthTokens>) {
     try {
-      const refreshed = await provider.refreshAccessToken(account.refreshToken, {})
-      const updated = {
-        userId,
-        provider: account.provider,
-        providerAccountId: account.providerAccountId,
-        accessToken: refreshed.accessToken ?? account.accessToken,
-        refreshToken: refreshed.refreshToken ?? account.refreshToken,
-        expiresAt: refreshed.expiresAt ?? null,
-        idToken: refreshed.idToken ?? account.idToken ?? null,
-        tokenType: refreshed.tokenType ?? account.tokenType ?? null,
-        scope: refreshed.scope ?? account.scope ?? null,
+      const refreshed = await refresh()
+      if (refreshed.accessToken) {
+        const updated = {
+          ...account,
+          accessToken: refreshed.accessToken,
+          refreshToken: refreshed.refreshToken ?? account.refreshToken,
+          expiresAt: refreshed.expiresAt ?? null,
+          idToken: refreshed.idToken ?? account.idToken ?? null,
+          tokenType: refreshed.tokenType ?? account.tokenType ?? null,
+          scope: refreshed.scope ?? account.scope ?? null,
+        }
+        await adapter.rotateAccount(account, updated)
       }
-      await adapter.updateAccount?.(updated)
-      return { accessToken: updated.accessToken!, expiresAt: updated.expiresAt }
     }
     catch {
-      return null
+      // Only a still-linked, unexpired credential from storage can be used after failure.
     }
+    const current = await linkedAccount(account.userId, account.provider)
+    return current?.providerAccountId === account.providerAccountId ? usableToken(current) : null
   }
 
-  async function startImpersonation(
-    adminUserId: string,
-    targetUserId: string,
-    options: StartImpersonationOptions = {},
-  ): Promise<ImpersonationResult | null> {
-    if (!resolvedImpersonation)
-      throw new GauError(ErrorCodes.IMPERSONATION_DISABLED)
-
-    const adminUser = await adapter.getUser(adminUserId)
-    if (!adminUser)
-      throw new GauError(ErrorCodes.USER_NOT_FOUND, `Admin user "${adminUserId}" not found`)
-
-    const hasAllowedRole = adminUser.role
-      ? resolvedImpersonation.allowedRoles.includes(adminUser.role)
-      : false
-    const isAdminUserId = resolvedRoles.adminUserIds.includes(adminUserId)
-
-    if (!hasAllowedRole && !isAdminUserId)
-      throw new GauError(ErrorCodes.IMPERSONATION_NOT_ALLOWED)
-
-    const targetUser = await adapter.getUser(targetUserId)
-    if (!targetUser)
-      throw new GauError(ErrorCodes.USER_NOT_FOUND, `Target user "${targetUserId}" not found`)
-
-    if (targetUser.role && resolvedImpersonation.cannotImpersonate.includes(targetUser.role))
-      throw new GauError(ErrorCodes.IMPERSONATION_TARGET_PROTECTED)
-
-    if (resolvedImpersonation.onImpersonate) {
-      await resolvedImpersonation.onImpersonate({
-        adminUserId,
-        targetUserId,
-        reason: options.reason,
-        timestamp: Date.now(),
-      })
-    }
-
-    const ttl = Math.min(options.ttl ?? resolvedImpersonation.maxTTL, resolvedImpersonation.maxTTL)
-    const expiresAt = Math.floor(Date.now() / 1000) + ttl
-
-    const impersonationToken = await createSession(targetUserId, {
-      impersonatedBy: adminUserId,
-      impersonationExpiresAt: expiresAt,
-    }, ttl)
-
-    const cookieOpts: SerializeOptions = {
-      ...cookieOptions,
-      maxAge: ttl,
-    }
-
-    const cookie = stringifySetCookie({ ...cookieOpts, name: SESSION_COOKIE_NAME, value: impersonationToken }, cookieOpts)
-
-    const stashToken = await signJWT({ adminUserId }, { ttl: resolvedImpersonation.maxTTL * 2 })
-    const stashCookie = stringifySetCookie({ ...cookieOpts, name: SESSION_STASH_COOKIE_NAME, value: stashToken }, cookieOpts)
-
-    return {
-      token: impersonationToken,
-      cookie,
-      originalCookie: stashCookie,
-      maxAge: ttl,
-    }
+  async function unlinkAccount(userId: string, providerId: string): Promise<void> {
+    const [account, other] = (await adapter.getAccounts(userId)).filter(candidate => candidate.provider === providerId)
+    if (!account)
+      throw new GauError(ErrorCodes.ACCOUNT_NOT_LINKED)
+    if (other)
+      throw new GauError(ErrorCodes.INVALID_REQUEST, 'More than one account is linked to this provider.')
+    if (requiredProviderIds.has(providerId))
+      throw new GauError(ErrorCodes.CANNOT_UNLINK_REQUIRED_PROVIDER)
+    const loginProviders = [...providerMap.values()].filter(provider => !provider.linkOnly).map(provider => provider.id)
+    const result = await adapter.unlinkAccount({ userId, provider: providerId, providerAccountId: account.providerAccountId, loginProviders })
+    if (result === 'not_found')
+      throw new GauError(ErrorCodes.ACCOUNT_NOT_LINKED)
+    if (result === 'last_account')
+      throw new GauError(ErrorCodes.CANNOT_UNLINK_LAST_ACCOUNT)
+    if (result === 'last_login')
+      throw new GauError(ErrorCodes.CANNOT_UNLINK_LAST_LOGIN)
   }
 
-  async function endImpersonation(request: Request): Promise<EndImpersonationResult | null> {
-    const cookieHeader = request.headers.get('cookie')
-    if (!cookieHeader)
-      return null
-
-    const parsedCookies = parseCookie(cookieHeader)
-    const stashToken = parsedCookies[SESSION_STASH_COOKIE_NAME]
-
-    if (!stashToken)
-      return null
-
-    const stashPayload = await verifyJWT<{ adminUserId: string }>(stashToken)
-    if (!stashPayload?.adminUserId)
-      return null
-    const adminUser = await adapter.getUser(stashPayload.adminUserId)
-    if (!adminUser)
-      return null
-
-    const restoredSession = await issueSession(stashPayload.adminUserId)
-
-    const clearStashCookie = stringifySetCookie({
-      ...cookieOptions,
-      name: SESSION_STASH_COOKIE_NAME,
-      value: '',
-      expires: new Date(0),
-      maxAge: 0,
-    }, cookieOptions)
-
-    return {
-      token: restoredSession.token,
-      cookie: restoredSession.cookie,
-      clearCookies: [clearStashCookie],
-    }
-  }
-
-  return {
-    ...adapter,
-    providerMap: providerMap as Map<ProviderId<TProviders[number]>, TProviders[number]>,
+  const auth: CoreAuth<TProviders, TPlugins> = {
+    adapter,
+    unlinkAccount,
+    providerMap: providerMap as unknown as ReadonlyMap<ProviderId<TProviders[number]>, Resolved<TProviders[number]>>,
+    plugins: plugins as Resolved<TPlugins>,
     basePath,
+    baseURL: publicURL,
     cookieOptions,
-    jwt: {
-      ttl: defaultTTL,
-    },
-    onOAuthExchange,
-    mapExternalProfile,
-    onBeforeLinkAccount,
-    onAfterLinkAccount,
+    session: { ttl: defaultTTL, strategy: sessionStrategy, refresh: sessionRefresh },
+    getJWKS: algorithm === 'ES256' && hasSecret ? signing.jwks : undefined,
+    hooks: composeHooks([...plugins.map((plugin) => plugin.hooks), hooks]),
     signJWT,
-    hashVerification,
     verifyJWT,
-    createSession,
     validateSession,
     issueSession,
     refreshSession,
+    revokeSessions,
     getAccessToken,
-    trustHosts,
-    autoLink,
-    allowDifferentEmails,
-    profiles: resolvedProfiles,
-    updateUserInfoOnLink,
-    sessionStrategy,
-    development: false,
-    roles: resolvedRoles,
-    cors: resolvedCors,
-    onError,
+    trustedOrigins,
+    redirectSchemes,
+    allowLoopbackRedirects,
+    linking: {
+      preventUnlink,
+      byVerifiedEmail: linking.byVerifiedEmail ?? true,
+      allowDifferentEmails: linking.allowDifferentEmails ?? true,
+      updateUserInfoOnLink: linking.updateUserInfoOnLink ?? false,
+    },
+    development,
+    cors,
     errorRedirect,
-    startImpersonation,
-    endImpersonation,
-    impersonation: resolvedImpersonation,
   }
+  Object.assign(auth, {
+    [AUTH_INTERNALS]: {
+      kit: pluginKit,
+      hashVerification,
+      generateUserId,
+      oauthTransactions: hasSecret ? pluginKit.signer('gau:oauth-transaction') : undefined,
+    },
+  })
+  for (const plugin of plugins) {
+    const members = plugin.init?.({ auth: auth as Auth, kit: pluginKit })
+    if (members === undefined) continue
+    if (!members || typeof members !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(members)))
+      throw new GauConfigError(`Plugin "${plugin.id}" init must return a plain object or undefined.`)
+    for (const key of Reflect.ownKeys(members)) {
+      if (key in auth)
+        throw new GauConfigError(`Plugin "${plugin.id}" adds "${String(key)}", which already exists on auth.`)
+    }
+    Object.assign(auth, members)
+  }
+  return auth as Auth<TProviders, TPlugins>
 }

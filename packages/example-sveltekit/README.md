@@ -1,38 +1,20 @@
-# sv
+# Gau with SvelteKit
 
-Everything you need to build a Svelte project, powered by [`sv`](https://github.com/sveltejs/cli).
+The server reads the client-safe session in [the root layout](src/routes/+layout.server.ts). `AuthProvider` uses it for the first render. The Account and Protected pages also check the session on the server and redirect signed-out visitors home.
 
-## Creating a project
+[Build the workspace](../../README.md#examples), then copy `.env.example` to `.env` in this directory.
 
-If you're seeing this, you've probably already done this step. Congrats!
+- Set `AUTH_SECRET` to a random secret of at least 32 bytes.
+- For local SQLite, set `TURSO_DB_URL=file:local.db` and leave `TURSO_AUTH_TOKEN` empty. For Turso, use a development database URL and token.
+- Set `PUBLIC_ENABLE_OFFLINE_DEMO_LOGIN=true` to try the app without an OAuth account. For OAuth, fill in the credentials for each provider you want to use. Register `http://localhost:5173/api/auth/callback/github` for GitHub, or replace `github` with `google`, `microsoft`, `facebook` or `discord`.
 
-```bash
-# create a new project in the current directory
-npx sv create
+Run these commands from this directory:
 
-# create a new project in my-app
-npx sv create my-app
+```sh
+bun run db:push
+bun run dev
 ```
 
-## Developing
+Open <http://localhost:5173>, sign in and reload `/protected` to see the server-rendered session.
 
-Once you've created a project and installed dependencies with `npm install` (or `pnpm install` or `yarn`), start a development server:
-
-```bash
-npm run dev
-
-# or start the server and open the app in a new browser tab
-npm run dev -- --open
-```
-
-## Building
-
-To create a production version of your app:
-
-```bash
-npm run build
-```
-
-You can preview the production build with `npm run preview`.
-
-> To deploy your app, you may need to install an [adapter](https://svelte.dev/docs/kit/adapters) for your target environment.
+To try impersonation, create a second user by signing in with another account. Use **Toggle Role** to make your test user an admin, then choose the other user. Only admins can list users. The role toggle and offline demo login are available only in the dev server.

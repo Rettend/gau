@@ -1,57 +1,94 @@
 ---
-title: Session Management
-description: How gau handles user sessions in different environments.
+title: Session management
+description: How gau creates, reads, refreshes and ends sessions.
 ---
 
-import { Steps } from '@astrojs/starlight/components'
+import { Steps } from '@/components'
 
-`gau`'s flexibility is achieved by supporting two primary session management strategies: **cookie-based** and **token-based** sessions.
+A gau session is a signed JWT. A web app on the same origin as gau keeps it in a cookie. A native app, or a browser app that doesn't send cookies to gau, keeps it as a token and sends it in the `Authorization: Bearer` header. gau accepts either on every route and checks the cookie first.
 
-## Cookie-Based Sessions (Web Apps)
+## Cookie sessions
 
-This is the most common method for full-stack web apps.
-
-### How It Works
+Use cookie sessions for web apps served from the same origin as gau.
 
 <Steps>
-1.  **Sign-In**: The user is redirected to the OAuth provider.
-2.  **Callback**: After successful authentication, the provider redirects the user back to your apps's callback URL (e.g., `/api/auth/callback/github`).
-3.  **Session Cookie**: `gau` validates the callback, creates a user session, and stores the session information in a `secure`, `HttpOnly` cookie.
-4.  **Authenticated Requests**: The browser automatically includes this cookie with every subsequent request to your backend. The server can then validate the cookie to identify the user.
+1. The user starts a sign-in, for example with `auth.signIn('github')`, and the browser goes to the provider.
+2. The provider sends the user back to gau's callback route, such as `/api/auth/callback/github`.
+3. gau checks the callback, finds or creates the user, and sets the session cookie. The cookie is `HttpOnly`, so page scripts can't read it.
+4. The browser sends the cookie with later requests, and your server reads the session from it.
 </Steps>
 
-This flow is handled automatically by the framework helpers, like `@rttnd/gau/sveltekit`.
+The framework integrations handle all of this. [Security](/guides/security/#secure-cookie-defaults) lists the cookie's name and attributes.
 
-The session cookie is named `__gau-session-token` by default and its attributes can be configured via the [`cookies`](/guides/configuration#cookies) option in `createAuth`.
+## Token sessions
 
----
-
-## Token-Based Sessions (Native Apps & SPAs)
-
-Cookies don't work well for desktop apps, mobile apps, or frontends hosted separately from the backend. For these cases, `gau` uses tokens instead.
-
-### How It Works
-
-The flow uses PKCE to securely pass the session token from your backend to the app, ensuring only the app that started the login can receive the token.
+Use token sessions for desktop and mobile apps, and for browser apps whose client is configured with `strategy: 'token'`. gau hands over the token with a one-time code protected by PKCE, so only the app that started the sign-in can redeem it.
 
 <Steps>
-1.  **Sign-In**: The client-side `signIn` function generates a PKCE `code_verifier` and `code_challenge`. It opens the system's web browser to the OAuth provider's authorization URL, including the challenge.
-2.  **Callback & Redirect**: After the user approves, the provider redirects to your backend. The backend validates the request and issues a short-lived **Auth Code** via a deep link redirect (e.g., `my-app://oauth/callback?code=...`).
-3.  **Exchange**: The operating system captures this custom URL and re-opens your native app. The app extracts the auth code and sends it, along with the original `code_verifier`, to the backend's `/token` endpoint.
-4.  **Token Storage**: Upon successful validation, the backend returns a session token. The client library stores it in:
-    -   **`localStorage`**: For the client to attach it to subsequent API requests in the `Authorization: Bearer <token>` header.
-    -   **A non-`HttpOnly` cookie**: This allows server-side rendering logic to access the session on the initial page load.
-5.  **Authenticated Requests**: The client now includes this token in the `Authorization` header for all subsequent API requests.
+1. The client creates a random PKCE verifier and sends its hash, the `code_challenge`, when it starts the sign-in.
+2. After the provider sends the user back, gau redirects to the app's `redirectTo` URL, such as `myapp://oauth/callback?code=...`, with a one-time code. The code expires after 60 seconds.
+3. The app sends JSON `{ code, codeVerifier }` to `POST /api/auth/token`.
+4. gau checks the verifier against the challenge and returns `{ "token": "..." }`.
+5. The client sends the token in the `Authorization: Bearer` header on later requests.
 </Steps>
 
-This is entirely managed by `gau`. The client libraries automatically handle storing the token and including it in requests, while the backend is designed to render the necessary redirect page.
+gau's browser and Tauri clients do these steps for you. By default they keep the token in `localStorage`. See [client storage and callbacks](/integrations/#cookie-mode-and-token-mode) for other options. When the server refreshes the session, the new token arrives in the `X-Refreshed-Token` response header and the client stores it.
 
-See the [Tauri integration guide](/integrations/tauri) for a practical example.
+See the [Tauri](/runtimes/tauri/) guide for a complete app, and [Security](/guides/security/#pkce) for the PKCE details.
 
-## Session Strategy
+## Session strategy
 
-You can control this behavior using the `session.strategy` option in `createAuth`.
+The `session.strategy` option in [`createAuth`](/guides/configuration/#sessionstrategy) decides how a sign-in ends:
 
--   `'auto'` (Default): Uses cookies unless the client supplies a PKCE challenge or redirects to a different host or custom URL scheme. Browser clients with `credentials: 'omit'` supply a challenge, including for same-origin sign-in.
--   `'cookie'`: Forces cookie-based sessions, even for cross-origin redirects (as long as the host is trusted).
--   `'token'`: Forces token-based sessions, even for same-origin redirects.
+- `'auto'` (default): gau uses a token session when the client sends a `code_challenge`, or when `redirectTo` points to another origin or a custom scheme such as `myapp://`. Otherwise it sets a cookie. Clients in token mode send a challenge even for a sign-in on the same origin.
+- `'cookie'`: always set a cookie, even when `redirectTo` points to another trusted origin.
+- `'token'`: always use a token session, even for redirects on the same origin.
+
+When gau would use a token session but the client sent no `code_challenge`, the sign-in fails when it starts, with `PKCE_CHALLENGE_MISSING`. Linking an account keeps the current session and is not affected.
+
+## Reading the session
+
+`GET /api/auth/session` returns the session in a form that is safe to send to the browser:
+
+```json
+{
+  "user": { "id": "...", "name": "Ada", "email": "ada@example.com", "emailVerified": true, "image": null, "role": null },
+  "session": { "sub": "...", "iat": 1767225600, "exp": 1767830400 },
+  "accounts": [{ "provider": "github", "providerAccountId": "12345", "canUnlink": false }],
+  "providers": ["github"],
+  "linkProviders": ["xbox"]
+}
+```
+
+- `session` holds `sub`, `iat` and, for expiring sessions, `exp`, plus fields returned by [plugins](/guides/plugins/#writing-a-plugin) through `session.toClient`. Neither session object contains the raw JWT.
+- `accounts` lists provider names, account IDs and `canUnlink`, never provider tokens.
+- `providers` lists the providers people can sign in with. In this example `xbox` is [link-only](/guides/account-linking/#link-only-providers), so it appears only in `linkProviders`.
+- `linkProviders` lists providers the user hasn't linked yet. It's empty when nobody is signed in or the session can't change sign-in methods. Use `canUnlink` to decide whether to offer a disconnect button. gau checks permissions again on each request.
+
+Without a session cookie or bearer token, the route returns `200` with `user`, `session` and `accounts` set to `null`. When the credential is invalid, expired or revoked, it returns `401` with the code `SESSION_INVALID`, and the same signed-out fields next to `error`. If the check itself fails, for example because the database is down, it returns `500` with `SESSION_VALIDATION_FAILED`, and the session is still good for the next try.
+
+[Framework middleware](/guides/middleware/) provides two ways to read the session:
+
+- `getSession()` returns `ClientSessionOf<typeof auth>`, the client-safe data above.
+- `getServerSession()` returns `ServerSessionOf<typeof auth>`, including verified claims, custom user columns and linked accounts' tokens. Keep this value on the server.
+
+Both types come from `@rttnd/gau`. When nobody is signed in, `getSession()` returns an object with `user: null` and `getServerSession()` returns `null`.
+
+## Refreshing sessions
+
+A session lasts [`session.ttl`](/guides/configuration/#sessionttl) seconds, 7 days by default. Once a session is past half its lifetime, framework middleware and `GET /api/auth/session` issue a new token, so active users stay signed in. Change when that happens, or turn it off, with [`session.refresh`](/guides/configuration/#sessionrefresh). A cookie session gets a new cookie, and a bearer session gets the new token in the `X-Refreshed-Token` response header. A native client that only calls the auth routes stays signed in as long as it reads the session now and then. You can also call `auth.refreshSession()` yourself. See [Middleware](/guides/middleware/) and [Refresh tokens](/guides/refresh-tokens/).
+
+## Signing out
+
+`POST /api/auth/signout` deletes the session cookie and returns `{ "message": "Signed out" }`. Add `?redirectTo=/path` to get a `303` redirect instead; the target must be on the app's own origin. The client helpers' `signOut()` calls this route.
+
+Signing out with a bearer token removes the token from the client only. gau doesn't keep a list of issued tokens, so a copy of the token stays valid on the server until it expires. To end it on the server, revoke the user's sessions.
+
+## Revoking sessions
+
+Revoking ends every session of a user, on every device, including tokens that were copied elsewhere and one-time codes not yet exchanged:
+
+- On the server, call `auth.revokeSessions(userId)`. It returns `false` when the user doesn't exist.
+- From the client, call `signOut({ everywhere: true })` or send `POST /api/auth/signout?everywhere=true` with the user's session. It fails with `401` without a valid session. A plugin can refuse it for some sessions; the impersonation plugin refuses it during impersonation.
+
+With Drizzle, the users table needs a non-null integer `sessionVersion` column with default `0`. `gauSchema()` includes it.

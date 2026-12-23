@@ -1,9 +1,15 @@
 import type { JWTPayload } from 'jose'
 import { createRemoteJWKSet, customFetch, jwtVerify } from 'jose'
+import { GauConfigError } from '../core/errors'
+import { authorizationCodeGrant, readProviderObject, refreshTokens, requestTokens, resolveClientAuthentication, secureEndpoint } from './codeFlow'
+import { isProviderSubject } from './utils'
+
+/** Allowed difference between our clock and the issuer's when checking ID token times. */
+export const CLOCK_SKEW_SECONDS = 60
 
 export type OIDCClientAuthentication =
   | { tokenEndpointAuthMethod?: 'none'; clientSecret?: never }
-  | { tokenEndpointAuthMethod: 'client_secret_basic'; clientSecret: string }
+  | { tokenEndpointAuthMethod: 'client_secret_basic' | 'client_secret_post'; clientSecret: string }
 
 export type OIDCClientConfig = OIDCClientAuthentication & {
   issuer: string
@@ -17,6 +23,7 @@ export interface OIDCDiscovery {
   issuer: string
   authorization_endpoint: string
   token_endpoint: string
+  userinfo_endpoint?: string
   jwks_uri: string
   id_token_signing_alg_values_supported: string[]
   token_endpoint_auth_methods_supported?: string[]
@@ -32,30 +39,15 @@ export interface OIDCTokenResponse {
   [key: string]: unknown
 }
 
-function secureUrl(value: unknown): string {
-  if (typeof value !== 'string') throw new Error('Invalid OIDC endpoint')
-  const url = new URL(value)
-  if (url.protocol !== 'https:' || url.username || url.password || url.hash)
-    throw new Error('OIDC endpoints must use HTTPS without credentials or fragments')
-  return value
-}
-
-function encodeFormComponent(value: string): string {
-  return new URLSearchParams({ value }).toString().slice('value='.length)
-}
-
 /** Shared discovery, token exchange, and signature verification for web and local OIDC clients. */
 export function createOIDCClient(config: OIDCClientConfig) {
-  const issuer = secureUrl(config.issuer)
-  if (new URL(issuer).search || !config.clientId?.trim()) throw new Error('Invalid OIDC client configuration')
-  const method = config.tokenEndpointAuthMethod ?? 'none'
-  if (method !== 'none' && method !== 'client_secret_basic')
-    throw new Error('Unsupported token endpoint authentication method')
-  if (method === 'client_secret_basic' && !config.clientSecret)
-    throw new Error('client_secret_basic requires a client secret')
-  if (method === 'none' && config.clientSecret !== undefined)
-    throw new Error('Public clients must not send a client secret')
-  const algorithms = config.signingAlgorithms ?? ['RS256']
+  const issuer = secureEndpoint(config.issuer)
+  if (new URL(issuer).search || !config.clientId?.trim()) throw new GauConfigError('Invalid OIDC client configuration')
+  const auth = resolveClientAuthentication({
+    clientSecret: config.clientSecret,
+    tokenEndpointAuthMethod: config.tokenEndpointAuthMethod ?? 'none',
+  })
+  const algorithms = [...(config.signingAlgorithms ?? ['RS256'])]
   if (
     !algorithms.length ||
     algorithms.some(
@@ -63,7 +55,7 @@ export function createOIDCClient(config: OIDCClientConfig) {
         !['RS256', 'RS384', 'RS512', 'PS256', 'PS384', 'PS512', 'ES256', 'ES384', 'ES512', 'EdDSA'].includes(algorithm),
     )
   )
-    throw new Error('Unsupported ID token signing algorithm')
+    throw new GauConfigError('Unsupported ID token signing algorithm')
   const request: typeof fetch = (...args) => (config.fetch ?? globalThis.fetch)(...args)
   let discovery: Promise<OIDCDiscovery> | undefined
   let discoveryExpiresAt = 0
@@ -76,21 +68,22 @@ export function createOIDCClient(config: OIDCClientConfig) {
       discovery = (async () => {
         const response = await request(`${issuer.replace(/\/$/, '')}/.well-known/openid-configuration`, {
           headers: { Accept: 'application/json' },
-          redirect: 'error',
+          redirect: 'manual',
         })
         if (!response.ok) throw new Error('OIDC discovery failed')
         const data = (await response.json()) as OIDCDiscovery
         if (data.issuer !== issuer) throw new Error('OIDC discovery issuer mismatch')
-        secureUrl(data.authorization_endpoint)
-        secureUrl(data.token_endpoint)
-        secureUrl(data.jwks_uri)
+        secureEndpoint(data.authorization_endpoint)
+        secureEndpoint(data.token_endpoint)
+        secureEndpoint(data.jwks_uri)
+        if (data.userinfo_endpoint !== undefined) secureEndpoint(data.userinfo_endpoint)
         if (
           !Array.isArray(data.id_token_signing_alg_values_supported) ||
           !algorithms.some((algorithm) => data.id_token_signing_alg_values_supported.includes(algorithm))
         )
           throw new Error('OIDC discovery has no supported signing algorithm')
         const methods = data.token_endpoint_auth_methods_supported ?? ['client_secret_basic']
-        if (!Array.isArray(methods) || !methods.includes(method))
+        if (!Array.isArray(methods) || !methods.includes(auth.tokenEndpointAuthMethod))
           throw new Error('Token endpoint authentication method is not supported')
         return data
       })()
@@ -102,37 +95,37 @@ export function createOIDCClient(config: OIDCClientConfig) {
     return discovery
   }
 
+  const tokenEndpoint = (metadata: OIDCDiscovery) =>
+    ({ fetch: request, url: metadata.token_endpoint, clientId: config.clientId, auth })
+
   async function exchangeAuthorizationCode(options: {
     code: string
     codeVerifier: string
     redirectUri: string
   }): Promise<OIDCTokenResponse> {
-    if (!options.code || !options.codeVerifier || !options.redirectUri) throw new Error('Incomplete OIDC token request')
+    const params = authorizationCodeGrant(options.code, options.codeVerifier, options.redirectUri)
     const metadata = await getDiscovery()
-    const headers: Record<string, string> = {
-      Accept: 'application/json',
-      'Content-Type': 'application/x-www-form-urlencoded',
+    return await requestTokens(tokenEndpoint(metadata), params, 'OIDC token exchange failed') as OIDCTokenResponse
+  }
+
+  async function refreshAccessToken(refreshToken: string) {
+    return refreshTokens(tokenEndpoint(await getDiscovery()), refreshToken)
+  }
+
+  /** Empty when the issuer has no userinfo endpoint or the request fails. */
+  async function fetchUserinfo(accessToken: string): Promise<Record<string, unknown>> {
+    const { userinfo_endpoint } = await getDiscovery()
+    if (!userinfo_endpoint) return {}
+    try {
+      const response = await request(userinfo_endpoint, {
+        headers: { Accept: 'application/json', Authorization: `Bearer ${accessToken}` },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(5000),
+      })
+      return await readProviderObject(response, 'OIDC userinfo request failed')
+    } catch {
+      return {}
     }
-    if (method === 'client_secret_basic') {
-      headers.Authorization = `Basic ${btoa(`${encodeFormComponent(config.clientId)}:${encodeFormComponent(config.clientSecret!)}`)}`
-    }
-    const response = await request(metadata.token_endpoint, {
-      method: 'POST',
-      headers,
-      redirect: 'error',
-      body: new URLSearchParams({
-        grant_type: 'authorization_code',
-        code: options.code,
-        code_verifier: options.codeVerifier,
-        redirect_uri: options.redirectUri,
-        client_id: config.clientId,
-      }),
-    })
-    // Do not include response bodies (which may contain credentials) in errors.
-    if (!response.ok) throw new Error('OIDC token exchange failed')
-    const tokens: unknown = await response.json()
-    if (!tokens || typeof tokens !== 'object' || Array.isArray(tokens)) throw new Error('Invalid OIDC token response')
-    return tokens as OIDCTokenResponse
   }
 
   async function verifyIdToken(idToken: string, expectedNonce: string): Promise<JWTPayload> {
@@ -147,15 +140,14 @@ export function createOIDCClient(config: OIDCClientConfig) {
       audience: config.clientId,
       algorithms: algorithms.filter((algorithm) => metadata.id_token_signing_alg_values_supported.includes(algorithm)),
       requiredClaims: ['sub', 'exp', 'iat', 'nonce'],
-      clockTolerance: 5,
+      clockTolerance: CLOCK_SKEW_SECONDS,
     })
     const now = Math.floor(Date.now() / 1000)
     if (
-      typeof payload.sub !== 'string' ||
-      !payload.sub ||
+      !isProviderSubject(payload.sub) ||
       typeof payload.iat !== 'number' ||
       !Number.isFinite(payload.iat) ||
-      payload.iat > now + 5 ||
+      payload.iat > now + CLOCK_SKEW_SECONDS ||
       typeof payload.exp !== 'number' ||
       !Number.isFinite(payload.exp) ||
       payload.exp <= payload.iat ||
@@ -170,5 +162,5 @@ export function createOIDCClient(config: OIDCClientConfig) {
     return payload
   }
 
-  return { getDiscovery, exchangeAuthorizationCode, verifyIdToken }
+  return { getDiscovery, exchangeAuthorizationCode, refreshAccessToken, verifyIdToken, fetchUserinfo }
 }

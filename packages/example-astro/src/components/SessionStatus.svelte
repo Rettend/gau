@@ -1,21 +1,22 @@
 <script lang="ts">
   import { useAuth } from '@rttnd/gau/client/svelte'
+  import { GauClientError } from '@rttnd/gau/client/vanilla'
   import { providers } from '../client/providers'
+  import type { auth as serverAuth } from '../server/auth'
 
   let { controls }: { controls: boolean } = $props()
-  const auth = useAuth()
+  const auth = useAuth<typeof serverAuth>()
   let error = $state('')
   let busy = $state(false)
-  const linked = $derived(auth.session.accounts?.map(account => account.provider) ?? [])
-  const available = $derived((auth.session.providers ?? []).filter(provider => !linked.includes(provider)))
+  const available = $derived(auth.session.user ? auth.session.linkProviders : auth.session.providers)
 
   async function run(action: () => Promise<void>) {
     busy = true
     error = ''
     try {
       await action()
-    } catch {
-      error = 'Could not update the session. Try again.'
+    } catch (cause) {
+      error = cause instanceof GauClientError ? cause.message : 'Could not update the session. Try again.'
     } finally {
       busy = false
     }
@@ -37,14 +38,13 @@
       <section class="space-y-3">
         <h3 class="text-lg tracking-wider">Linked Accounts</h3>
         <div class="flex flex-wrap gap-4">
-          {#each linked as provider (provider)}
+          {#each auth.session.accounts ?? [] as { provider, canUnlink } (provider)}
             <div class="px-4 py-2 border border-emerald-900/30 rounded bg-zinc-800 flex gap-3 items-center">
               <span aria-hidden="true" class={`${providers[provider]?.icon ?? ''} size-5`}></span>
               <span>{providers[provider]?.label ?? provider}</span>
               <button
                 aria-label={`Unlink ${providers[provider]?.label ?? provider}`}
-                title={linked.length === 1 ? 'Keep at least one linked account' : 'Unlink account'}
-                disabled={busy || linked.length === 1}
+                disabled={busy || !canUnlink}
                 class="i-ph:x-bold transition-colors hover:text-red-400 disabled:opacity-30"
                 onclick={() => run(() => auth.unlinkAccount(provider))}
               ></button>
@@ -62,6 +62,9 @@
               class="px-4 py-2 border border-emerald-900/30 rounded bg-zinc-800 flex gap-2 items-center transition-colors hover:border-emerald-800/50 hover:bg-zinc-700">
               <span aria-hidden="true" class={`${providers[provider]?.icon ?? ''} size-5`}></span>
               <span>{providers[provider]?.label ?? provider}</span>
+              {#if !auth.session.user && auth.lastUsedProvider === provider}
+                <span class="example-badge">Last used</span>
+              {/if}
             </a>
           {/each}
         </div>

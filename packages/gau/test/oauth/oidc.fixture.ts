@@ -7,15 +7,15 @@ export const clientId = 'oaiapp_test'
 export const redirectUri = 'https://app.example/api/auth/callback/chatgpt'
 const keys = generateKeyPair('RS256')
 
-export async function oidcFixture() {
+export async function oidcFixture(providerIssuer = issuer) {
   const { privateKey, publicKey } = await keys
   const jwk = { ...(await exportJWK(publicKey)), kid: 'test-key', alg: 'RS256', use: 'sig' }
   const jwksKeys = [jwk]
   const metadata = {
-    issuer,
-    authorization_endpoint: `${issuer}/api/accounts/authorize`,
-    token_endpoint: `${issuer}/api/accounts/oauth/token`,
-    jwks_uri: `${issuer}/.well-known/jwks.json`,
+    issuer: providerIssuer,
+    authorization_endpoint: `${providerIssuer}/api/accounts/authorize`,
+    token_endpoint: `${providerIssuer}/api/accounts/oauth/token`,
+    jwks_uri: `${providerIssuer}/.well-known/jwks.json`,
     id_token_signing_alg_values_supported: ['RS256'],
     token_endpoint_auth_methods_supported: ['none', 'client_secret_basic'],
   }
@@ -36,7 +36,7 @@ export async function oidcFixture() {
   ) {
     const now = Math.floor(Date.now() / 1000)
     return new SignJWT({
-      iss: issuer,
+      iss: providerIssuer,
       aud: clientId,
       sub: 'subject',
       exp: now + 300,

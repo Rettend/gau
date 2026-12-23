@@ -1,54 +1,85 @@
-import type { GauSession, ProviderIds } from '../../core'
-import type { ClientAuthControls } from '../shared/clientAuth'
+import type { ClientSessionOf } from '../../core/types'
+import type { ClientAuthControls, FrameworkPluginOptions } from '../shared/clientAuth'
+import type { ClientPluginMap, ClientPluginsOf, PluginActionsOf, PluginsRequirement, PluginStateOf } from '../shared/plugins'
+import type { AuthClient, AuthClientOptions } from '../vanilla'
 import { BROWSER } from 'esm-env'
 import { getContext, onMount, setContext, untrack } from 'svelte'
-import { createClientAuth, createEmptyClientSession } from '../shared/clientAuth'
+import { checkFrameworkPluginKey, createClientAuth, createEmptyClientSession } from '../shared/clientAuth'
 import { createAuthClient } from '../vanilla'
-import type { AuthClient } from '../vanilla'
 
-interface AuthContextValue<TAuth = unknown> extends ClientAuthControls<TAuth> {
-  session: GauSession<ProviderIds<TAuth>>
+export { type ErrorCode, ErrorCodes, GauClientError } from '../shared/errors'
+
+type AuthContextValue<TAuth, TPlugins extends ClientPluginMap> = ClientAuthControls<TAuth> & {
+  session: ClientSessionOf<TAuth>
   isLoading: boolean
   sessionError: unknown | null
-}
+} & Readonly<PluginStateOf<TPlugins>> & PluginActionsOf<TPlugins>
 
 const AUTH_CONTEXT_KEY = Symbol('gau-auth')
 
-export function createSvelteAuth<const TAuth = unknown>({
+type SvelteAuthOptions<TAuth, TPlugins extends ClientPluginMap> = {
+  baseUrl?: string
+  scheme?: string
+  strategy?: AuthClientOptions['strategy']
+  tokenStore?: AuthClientOptions['tokenStore']
+  /** Exact origins, besides the auth base URL's, that `fetch` may send the session token to. */
+  fetchOrigins?: string[]
+  redirectTo?: string
+  session?: ClientSessionOf<TAuth>
+  client?: AuthClient<TAuth, TPlugins>
+  plugins?: TPlugins
+  replaceUrl?: (url: string) => void | Promise<void>
+}
+
+type SvelteAuthController<TAuth = unknown, TPlugins extends ClientPluginMap = ClientPluginsOf<TAuth>> =
+  AuthContextValue<TAuth, TPlugins> & { setSession: (session: ClientSessionOf<TAuth>) => void }
+
+export function createSvelteAuth<const TAuth = unknown, const TPlugins extends ClientPluginMap = ClientPluginsOf<TAuth>>(
+  options: SvelteAuthOptions<TAuth, TPlugins> & FrameworkPluginOptions<TAuth, TPlugins>,
+): SvelteAuthController<TAuth, TPlugins>
+export function createSvelteAuth<const TAuth = unknown, const TPlugins extends ClientPluginMap = ClientPluginsOf<TAuth>>(
+  ...args: {} extends TPlugins ? [options?: undefined] : [options: never]
+): SvelteAuthController<TAuth, TPlugins>
+export function createSvelteAuth<const TAuth = unknown, const TPlugins extends ClientPluginMap = ClientPluginsOf<TAuth>>({
   baseUrl = '/api/auth',
-  scheme = 'gau',
+  scheme,
+  strategy,
+  tokenStore,
+  fetchOrigins,
   redirectTo: defaultRedirectTo,
   session: initialSession,
   client: suppliedClient,
+  plugins,
   replaceUrl,
-}: {
-  baseUrl?: string
-  scheme?: string
-  redirectTo?: string
-  session?: GauSession<ProviderIds<TAuth>>
-  client?: AuthClient<TAuth>
-  replaceUrl?: (url: string) => void | Promise<void>
-} = {}) {
-  type CurrentSession = GauSession<ProviderIds<TAuth>>
-
+}: SvelteAuthOptions<TAuth, TPlugins> = {}): SvelteAuthController<TAuth, TPlugins> {
   const client =
     suppliedClient ??
-    createAuthClient<TAuth>({
+    createAuthClient<TAuth, TPlugins>({
       baseUrl,
       scheme,
+      strategy,
+      tokenStore,
+      fetchOrigins,
       session: initialSession,
-    })
-  if (suppliedClient && initialSession) client.setSession(initialSession)
+      plugins,
+    } as AuthClientOptions<TAuth, TPlugins> & PluginsRequirement<TPlugins>)
+  // A supplied client can outlive a request on the server, so it is left alone there.
+  const hydrated = client.strategy === 'cookie' ? initialSession : undefined
+  if (BROWSER && suppliedClient && hydrated) client.setSession(hydrated)
 
-  let session: CurrentSession = $state(initialSession ?? suppliedClient?.session ?? createEmptyClientSession())
-  let isLoading = $state(!client.sessionLoaded)
-  let sessionError = $state<unknown | null>(client.sessionError)
+  let session = $state.raw(BROWSER ? client.session : hydrated ?? createEmptyClientSession() as ClientSessionOf<TAuth>)
+  let isLoading = $state(BROWSER ? !client.sessionLoaded : !hydrated)
+  let sessionError = $state<unknown | null>(BROWSER ? client.sessionError : null)
+  let pluginState = $state.raw(client.pluginState)
 
-  const auth = createClientAuth<TAuth>({
+  const auth = createClientAuth<TAuth, TPlugins>({
     client,
     redirectTo: defaultRedirectTo,
     setSession: (next) => {
       session = next
+    },
+    setPluginState: (next) => {
+      pluginState = next
     },
     onReady: () => {
       isLoading = false
@@ -57,19 +88,15 @@ export function createSvelteAuth<const TAuth = unknown>({
     onSessionError: (error) => {
       sessionError = error
     },
-    replaceUrl: replaceUrl ?? replaceUrlSafe,
+    replaceUrl,
   })
-
-  async function replaceUrlSafe(url: string) {
-    if (BROWSER) window.history.replaceState(window.history.state, '', url)
-  }
 
   onMount(() => {
     session = client.session
     return auth.mount()
   })
 
-  const contextValue: AuthContextValue<TAuth> = {
+  const contextValue = {
     get session() {
       return session
     },
@@ -79,20 +106,30 @@ export function createSvelteAuth<const TAuth = unknown>({
     get sessionError() {
       return sessionError
     },
-    ...auth.controls,
   }
-
-  setContext(AUTH_CONTEXT_KEY, contextValue)
-  return {
-    setSession(next: CurrentSession) {
+  const controller = {
+    setSession(next: ClientSessionOf<TAuth>) {
+      if (client.strategy === 'token') return
       untrack(() => client.setSession(next))
-      session = next
+      session = client.session
     },
   }
+
+  for (const key of Object.keys(client.pluginActions)) checkFrameworkPluginKey(contextValue, key)
+  Object.assign(contextValue, auth.controls)
+  for (const key of Object.keys(client.pluginState)) {
+    checkFrameworkPluginKey(contextValue, key)
+    Object.defineProperty(contextValue, key, {
+      enumerable: true,
+      get: () => pluginState[key as keyof typeof pluginState],
+    })
+  }
+  setContext(AUTH_CONTEXT_KEY, contextValue)
+  return Object.assign(contextValue, controller) as SvelteAuthController<TAuth, TPlugins>
 }
 
-export function useAuth<const TAuth = unknown>(): AuthContextValue<TAuth> {
-  const context = getContext<AuthContextValue<TAuth>>(AUTH_CONTEXT_KEY)
+export function useAuth<const TAuth = unknown, const TPlugins extends ClientPluginMap = ClientPluginsOf<TAuth>>(): AuthContextValue<TAuth, TPlugins> {
+  const context = getContext<AuthContextValue<TAuth, TPlugins>>(AUTH_CONTEXT_KEY)
   if (!context) throw new Error('useAuth must be used within an AuthProvider')
 
   return context

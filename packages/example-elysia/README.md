@@ -1,6 +1,6 @@
 # Gau with Elysia
 
-Copy `.env.example` to `.env` and set your auth secret and OAuth credentials. Callback URLs use `http://localhost:3000/api/auth/callback/github` and `http://localhost:3000/api/auth/callback/google`.
+Copy `.env.example` to `.env`, set `AUTH_SECRET` to a random secret of at least 32 bytes, and add your OAuth credentials. Callback URLs use `http://localhost:3000/api/auth/callback/github` and `http://localhost:3000/api/auth/callback/google`.
 
 From the repository root:
 

@@ -1,10 +1,15 @@
-import type { GauSession } from '@rttnd/gau'
-import type { AuthClient } from '@rttnd/gau/client/vanilla'
+import type { ClientSessionOf } from '@rttnd/gau'
+import type { auth } from '../server/auth'
 import { createAuthClient } from '@rttnd/gau/client/vanilla'
+import { lastUsedProviderClient } from '@rttnd/gau/plugins/lastUsedProvider/client'
 
-let client: AuthClient | undefined
+export type Session = ClientSessionOf<typeof auth>
 
-export function getBrowserClient(session: GauSession) {
+export const createPlugins = (initial: string | null) => ({ lastUsedProvider: lastUsedProviderClient({ initial }) })
+
+let client: ReturnType<typeof createAuthClient<unknown, ReturnType<typeof createPlugins>>> | undefined
+
+export function getBrowserClient(session: Session, plugins: ReturnType<typeof createPlugins>) {
   if (import.meta.env.SSR) return undefined
-  return (client ??= createAuthClient({ baseUrl: '/api/auth', session }))
+  return (client ??= createAuthClient({ baseUrl: '/api/auth', session, plugins }))
 }

@@ -1,3 +1,4 @@
+import { dev } from '$app/environment'
 import { command, getRequestEvent } from '$app/server'
 import { env as publicEnv } from '$env/dynamic/public'
 import { auth } from '$lib/server/auth'
@@ -7,7 +8,7 @@ const OFFLINE_DEMO_NAME = 'Offline Demo'
 const OFFLINE_DEMO_TTL = 60 * 60 * 24 * 7
 
 export const offlineDemoLogin = command(async () => {
-  if (publicEnv.PUBLIC_ENABLE_OFFLINE_DEMO_LOGIN !== 'true') {
+  if (!dev || publicEnv.PUBLIC_ENABLE_OFFLINE_DEMO_LOGIN !== 'true') {
     return {
       success: false as const,
       error: 'Offline demo login is disabled.',
@@ -16,10 +17,10 @@ export const offlineDemoLogin = command(async () => {
 
   const { cookies } = getRequestEvent()
 
-  let user = await auth.getUserByEmail(OFFLINE_DEMO_EMAIL)
+  let user = await auth.adapter.getUserByEmail(OFFLINE_DEMO_EMAIL)
 
   if (!user) {
-    user = await auth.createUser({
+    user = await auth.adapter.createUser({
       name: OFFLINE_DEMO_NAME,
       email: OFFLINE_DEMO_EMAIL,
       emailVerified: true,

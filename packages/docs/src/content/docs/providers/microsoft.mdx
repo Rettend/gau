@@ -3,76 +3,101 @@ title: Microsoft Entra ID
 description: How to set up Microsoft Entra ID as an OAuth provider with gau.
 ---
 
-import Aside from 'starlight-plugin-icons/components/Aside.astro'
+import { Aside } from '@/components'
 
-### Resources
+## Register an app
 
-- [Microsoft Entra ID Docs](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols-oidc)
-- [Microsoft Entra admin center](https://entra.microsoft.com/)
+Register an app in the [Microsoft Entra admin center](https://entra.microsoft.com/). Under "Supported account types", choose who can sign in; this has to match the `tenant` option below. Create a client secret under "Certificates & secrets". Microsoft's reference: [OpenID Connect on the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols-oidc).
 
-### Environment variables
+## Callback URL
 
-```text title=".env"
+Under "Authentication", add a "Web" platform and add this redirect URI. Microsoft accepts several, so you can add your development and production URLs to the same app.
+
+```txt
+https://example.com/api/auth/callback/microsoft
+```
+
+Replace `https://example.com` with your app's public origin (your `baseURL`, or the request's origin when `baseURL` isn't set). `/api/auth` is the default `basePath`; if you changed it, use your own path.
+
+## Configure
+
+```txt title=".env"
 MICROSOFT_CLIENT_ID=
 MICROSOFT_CLIENT_SECRET=
 ```
 
-### Callback URL
-
-Under your app registration's "Authentication" settings, you need to add a "Web" platform and configure the redirect URI.
-
-```
-/api/auth/callback/microsoft
-```
-
-Microsoft allows adding multiple redirect URIs, so add both your development and production URLs.
-
-### Config
-
-The `openid`, `profile`, `email`, and `User.Read` scopes are requested by default.
-
-<Aside type="note">
-  If you plan to accept work and school accounts too, make sure to request the `verified_primary_email` optional claim. It's under your app registration's "Token configuration" settings.
-</Aside>
-
 ```ts title="auth.ts"
 import process from 'node:process'
-import { createAuth } from '@rttnd/gau/core'
+import { createAuth } from '@rttnd/gau'
+import { MemoryAdapter } from '@rttnd/gau/adapters/memory'
 import { Microsoft } from '@rttnd/gau/oauth'
 
 export const auth = createAuth({
+  adapter: MemoryAdapter(), // Use a persistent adapter in production.
+  jwt: { secret: process.env.AUTH_SECRET! },
   providers: [
     Microsoft({
-      clientId: process.env.MICROSOFT_CLIENT_ID,
-      clientSecret: process.env.MICROSOFT_CLIENT_SECRET,
+      clientId: process.env.MICROSOFT_CLIENT_ID!,
+      clientSecret: process.env.MICROSOFT_CLIENT_SECRET!,
+      tenant: 'common',
     }),
   ],
 })
 ```
 
-### Provider params
+## Options
 
-#### tenant
+- `clientId` and `clientSecret` (required): the credentials from the app you registered.
+- `id`: the provider ID, used in routes, clients and stored accounts. The default is `'microsoft'`. To use Microsoft with two sets of options, add it twice with different IDs; see [One provider with several configurations](/guides/configuration/#one-provider-with-several-configurations).
+- `tenant`: who can sign in. The default is `'common'`.
+  - `'common'`: personal Microsoft accounts and work or school accounts.
+  - `'consumers'`: personal Microsoft accounts only.
+  - `'organizations'`: work or school accounts only.
+  - A tenant ID or domain, such as `'contoso.onmicrosoft.com'`: accounts from that one organization.
+- `prompt`: how Microsoft prompts the user: `'login'`, `'none'`, `'consent'` or `'select_account'`. Not set by default.
+- `scopes`: the default is `['openid', 'profile', 'email']`. Setting `scopes` replaces the default list, which must still include `openid` and `profile`. Add scopes such as `User.Read` to call Microsoft Graph with the access token, or `offline_access` to get a refresh token. gau uses the same scopes when refreshing tokens.
+- `redirectUri`: the full callback URL to send to Microsoft. By default gau builds it from `baseURL` (or the request's origin) and `basePath`, as shown above.
+- `params`: extra query parameters added to the authorization URL.
+- `linkOnly`: set to `true` to allow Microsoft only for [linking](/guides/account-linking/) to a signed-in user, not for sign-in.
+- `allowEmailAutoLink`: set to `false` to stop Microsoft sign-ins from linking to existing users by email. Other providers still follow `linking.byVerifiedEmail`.
 
-> Type: `'common' | 'organizations' | 'consumers' | (string & {})`
->
-> Default: `'common'`
+gau reads the user from the signed ID token. The account ID is the user's object ID (`oid`), or for a personal account the 16-character account ID inside it. The profile has no avatar, because Microsoft serves photos only with an access token.
 
-The tenant segment used in the authorize and token endpoints.
-You can also pass a specific tenant ID.
+## When the email counts as verified
 
-- `"consumers"` is personal accounts only.
-- `"organizations"` is work/school accounts only.
-- `"common"` works with both.
+gau treats a Microsoft email as verified only when all of these are true:
 
-#### prompt
+- It comes from the ID token's `email` claim.
+- The account is a personal Microsoft account, or the token has `xms_edov: true`, which means the organization has verified it owns the email's domain.
+- For work and school accounts, the token must explicitly identify a member (`acct: 0`). Personal accounts can omit `acct`. Guest accounts never qualify.
 
-> Type: `'login' | 'none' | 'consent' | 'select_account' | (string & {})`
+If that evidence is missing, the profile may still include the `email` or `preferred_username` claim. Neither counts as verified. To [link Microsoft to an existing user](/guides/account-linking/) without a verified address, sign in to that account first.
 
-Optional prompt behavior to request at Microsoft.
+<Aside type="note">
+  To verify addresses for work and school accounts, add the `email`, `acct` and `xms_edov` optional claims to the ID token under "Token configuration" in your app registration. Without them, emails from those accounts are never verified.
+</Aside>
 
-#### params
+## More than one tenant
 
-> Type: `Record<string, string>`
+To offer more than one tenant with the same app, for example a general sign-in and one for a single organization, add Microsoft twice with different IDs:
 
-Extra query params appended to the authorization URL.
+```ts title="auth.ts"
+export const auth = createAuth({
+  // ...
+  providers: [
+    Microsoft({
+      clientId: process.env.MICROSOFT_CLIENT_ID!,
+      clientSecret: process.env.MICROSOFT_CLIENT_SECRET!,
+    }),
+    Microsoft({
+      id: 'contoso',
+      clientId: process.env.MICROSOFT_CLIENT_ID!,
+      clientSecret: process.env.MICROSOFT_CLIENT_SECRET!,
+      tenant: 'contoso.onmicrosoft.com',
+      prompt: 'select_account',
+    }),
+  ],
+})
+```
+
+The client signs in with `authClient.signIn('contoso')`, and the server reads its token with `auth.getAccessToken(userId, 'contoso')`, which refreshes against that tenant with that provider's scopes. Each ID stores its own account and has its own callback URL, such as `/api/auth/callback/contoso`, which you register in the app registration too. `getAccessToken` returns `null` when the user has no account for that ID, or the token has expired and can't be refreshed. See [refresh tokens](/guides/refresh-tokens/) for how refreshing works.

@@ -1,333 +1,362 @@
 ---
-title: Advanced Use Cases
-description: Programmatic sessions and custom authentication flows in gau.
+title: Advanced use cases
+description: Issue and refresh sessions yourself for guest accounts, invites and devices.
 ---
 
-import { Steps, Tabs, TabItem, Aside, Code } from '@astrojs/starlight/components'
+import { Steps, Tabs, TabItem, Aside } from '@/components'
 
-Beyond standard OAuth flows, `gau` exposes APIs for building custom auth flows. This includes **programmatic session issuing** for guest logins and invites, and **session refresh** to keep users signed in.
+Besides the provider flows, `auth` has methods to issue and refresh sessions yourself. Use them for guest accounts, invite links, devices that can't open a browser, or your own sign-in flow.
+
+The examples keep server code in `src/server`. In SvelteKit, use `src/lib/server` instead.
 
 ## The `issueSession` method
 
-This method lets you programmatically create sessions for any user. It returns both a JWT token and a ready-to-use `Set-Cookie` header.
+`auth.issueSession` creates a session for any user. It returns the session token and ready-to-use `Set-Cookie` header values.
 
 ```ts
-const { token, cookie, cookieName, maxAge } = await auth.issueSession(userId, {
-  data: { customClaim: 'value' },  // Optional: custom JWT claims
-  ttl: 3600                        // Optional: override default TTL (seconds)
+import { auth } from './auth'
+
+const { token, cookies, cookieName, maxAge } = await auth.issueSession(userId, {
+  data: { plan: 'pro' },
+  ttl: 3600,
 })
-
-// For web apps: set the cookie
-response.headers.set('Set-Cookie', cookie)
-
-// For native/mobile apps: use the token directly  
-headers: { Authorization: `Bearer ${token}` }
 ```
 
-This enables use cases that OAuth alone can't handle:
-- **Guest sessions** - Let users use your app without signing up, and still save their data in the db
-- **Invite redemption** - Auto sign-in after claiming an invite
-- **Device claiming** - Authenticate IoT devices or kiosks
-- **Magic links / OTP** - Build your own email auth flow
+- `data`: extra claims to store in the session. Read them with `getServerSession()` or `auth.validateSession`. The client session only includes fields a [plugin](/guides/plugins/#writing-a-plugin) explicitly exposes. A signed JWT isn't encrypted, so keep secrets out of `data`.
+- `ttl`: the lifetime in seconds, a whole number. Defaults to [`session.ttl`](/guides/configuration/#sessionttl). `0` makes a session that doesn't expire, and its cookie then lasts 400 days.
+
+A web app sends each value in `cookies` as its own `Set-Cookie` header. A native app or device sends `token` in an `Authorization: Bearer` header.
+
+If no user has that ID, `issueSession` throws a `GauError` with the code `USER_NOT_FOUND`.
+
+This covers cases that a provider sign-in can't:
+
+- **Guest sessions**, so people can use your app and keep their data before they sign up.
+- **Invite redemption**, to sign someone in as soon as they claim an invite.
+- **Device claiming**, for kiosks and other devices without a browser.
+- **Your own sign-in flow**. For sign-in by email code, use the built-in [Email](/providers/email/) provider.
 
 <Aside type="tip">
-For **admin impersonation**, use the built-in [User Impersonation](/advanced/user-impersonation) feature instead of manually issuing sessions with custom claims. It provides proper session management, audit hooks, and secure session restoration.
+  To act as another user, use the [impersonation plugin](/advanced/user-impersonation/) instead of issuing a session for that user. It limits what the session can do, logs who started it, and restores the administrator's session.
 </Aside>
 
 ## The `refreshSession` method
 
-Extend an existing session's lifetime by issuing a new token. Preserves all custom claims from the original.
-
-You can pass either a raw token string or a `Request` object, which auto-detects cookie vs bearer token.
+`auth.refreshSession` issues a new token for a valid session and keeps all its custom claims. Pass a `Request`, and gau reads the token from the session cookie or the `Authorization` header:
 
 ```ts
-const refreshed = await auth.refreshSession(request, {
-  ttl: 3600,      // Optional: override TTL
-  threshold: 0.5  // Optional: only refresh if past 50% of TTL
-})
+import { auth } from './auth'
+
+const refreshed = await auth.refreshSession(request, { threshold: 0.5 })
+if (refreshed?.source === 'cookie')
+  response.headers.append('Set-Cookie', refreshed.cookie)
 ```
 
-Or a raw token string, and use the `source` field.
+You can also pass the token string. The result's `source` then is `'token'`.
 
-```ts
-const refreshed = await auth.refreshSession(existingToken, { threshold: 0.5 })
+Options:
 
-if (refreshed) {
-  if (refreshed.source === 'cookie') {
-    response.headers.set('Set-Cookie', refreshed.cookie)
-  }
-}
-```
+- `ttl`: the lifetime of the new token in seconds. By default the new token keeps the original session's lifetime.
+- `threshold`: refresh only after this fraction of the lifetime has passed, a number between 0 and 1. A session without expiry is never refreshed when you set `threshold` without `ttl`.
 
-**Options:**
-- `ttl` - Override the default TTL for the new token
-- `threshold` - Only refresh if the session is past this fraction of its TTL (0-1).
+The result has the same fields as `issueSession`, plus `source`: `'cookie'`, `'bearer'` or `'token'`. Send the new cookie back for `'cookie'`, and give the new token to the client for `'bearer'`.
 
-**Result includes:**
-- `token` - The new JWT token
-- `cookie` - Ready-to-use `Set-Cookie` header value
-- `source` - How the original token was provided: `'cookie'`, `'bearer'`, or `'token'`
+It returns `null` when the token is invalid or expired, the threshold hasn't been reached, the user was deleted, or the user's sessions were revoked.
 
-Returns `null` if the token is invalid, expired, below threshold, or the user no longer exists.
-
-For framework-specific middleware helpers (SolidStart/SvelteKit), see the [Middleware](/guides/middleware) guide.
+The framework middleware does this for you on every request. See [Middleware](/guides/middleware/).
 
 ---
 
-## Guest Login
+## Guest sign-in
 
-Let users use your app without requiring OAuth sign-up. Later, they can upgrade their guest account by linking an OAuth provider.
-
-<Steps>
-1. ##### Create a Guest User
-
-    When a user wants to use your app as a guest, create a user record and issue a session.
-
-    Consider not doing this on page visit, instead require a button click or captcha.
-
-    ```ts title="routes/api/guest/+server.ts"
-    import { auth } from '$lib/server/auth'
-
-    export async function POST() {
-      const guestUser = await auth.createUser({
-        name: `Guest ${Date.now()}`,
-      })
-
-      const { cookie } = await auth.issueSession(guestUser.id, {
-        data: { isGuest: true },
-        ttl: 60 * 60 * 24 * 365, // 1 year
-      })
-
-      return new Response(JSON.stringify({ success: true }), {
-        headers: { 'Set-Cookie': cookie },
-      })
-    }
-    ```
-
-    <Aside type="tip">
-      Consider refreshing the guest session on each visit to keep it alive. See [Keep Sessions Alive](#keep-sessions-alive-optional).
-
-      If you want guest accounts to persist for a long time, use a large TTL (e.g. 1 year) instead of `0`. Setting `ttl: 0` will cause the session cookie to be deleted immediately by the browser.
-    </Aside>
-
-2. ##### Detect Guest Users
-
-    In your app, check for the guest claim:
-
-    ```ts title="routes/+layout.server.ts"
-    export async function load({ locals }) {
-      const session = await locals.getSession()
-      
-      return {
-        user: session?.user,
-        isGuest: session?.session?.isGuest === true,
-      }
-    }
-    ```
-
-3. ##### Keep Sessions Alive (Optional)
-
-    Use the middleware helpers to automatically extend sessions on each visit. See the [Middleware](/guides/middleware) guide.
-
-4. ##### Upgrade Guest to Full Account
-
-    When a guest decides to sign up, they simply sign in with an OAuth provider. Thanks to [Account Linking](/guides/account-linking), their existing user record will be linked to the new provider.
-
-    <Aside type="tip">
-      You may want to add a name and email to the guest user during the linking process using the `onAfterLinkAccount` hook.
-    </Aside>
-</Steps>
-
----
-
-## Private Beta Invites (with Auto Sign-In)
-
-Build a closed beta where users need a valid invite token to join. When they redeem their invite, automatically sign them in.
+Let people use your app without a provider sign-in. Later, they can keep their data by linking a provider.
 
 <Steps>
-1. ##### Generate Invite Tokens
+1. ##### Create a guest user
 
-    Use `auth.signJWT` to create invite tokens. Add a `purpose` claim to distinguish them from session tokens, and a `jti` (JWT ID) for tracking:
+    Create a user and issue a session. Do this when someone clicks a button or passes a captcha, not on every page visit.
 
-    ```ts title="invites.ts"
+    ```ts title="src/server/guest.ts"
     import { auth } from './auth'
 
-    export async function createInviteToken() {
-      const token = await auth.signJWT(
-        {
-          purpose: 'beta-invite',
-          jti: crypto.randomUUID(),
-        },
-        { ttl: 60 * 60 * 24 * 7 }, // Expires in 7 days
-      )
-      return token
+    export async function createGuest() {
+      const guest = await auth.adapter.createUser({ name: 'Guest' })
+
+      const { cookies } = await auth.issueSession(guest.id, {
+        data: { isGuest: true },
+        ttl: 60 * 60 * 24 * 365,
+      })
+
+      return new Response(null, { status: 204, headers: cookies.map((cookie): [string, string] => ['Set-Cookie', cookie]) })
     }
     ```
 
-2. ##### Store Used Tokens
+    Then call it from a `POST` route:
 
-    Prevent tokens from being redeemed multiple times by tracking them:
+    <Tabs syncKey="framework">
+      <TabItem label="SvelteKit">
+        ```ts title="src/routes/api/guest/+server.ts"
+        import { createGuest } from '$lib/server/guest'
 
-    <Tabs syncKey="db">
-      <TabItem label="SQLite">
-        ```ts title="db/schema.ts" ins={3-6}
-        // ... existing Users and Accounts tables
-
-        export const UsedInviteTokens = sqliteTable('used_invite_tokens', {
-          jti: text().primaryKey(),
-          usedAt: integer({ mode: 'timestamp' }).$defaultFn(() => new Date()),
-        });
+        export const POST = () => createGuest()
         ```
       </TabItem>
-      <TabItem label="PostgreSQL">
-        ```ts title="db/schema.ts" ins={3-6}
-        // ... existing Users and Accounts tables
+      <TabItem label="Solid">
+        ```ts title="src/routes/api/guest.ts"
+        import { createGuest } from '~/server/guest'
 
-        export const UsedInviteTokens = pgTable('used_invite_tokens', {
-          jti: text().primaryKey(),
-          usedAt: timestamp().defaultNow(),
-        });
+        export const POST = () => createGuest()
+        ```
+      </TabItem>
+      <TabItem label="Marko">
+        ```ts title="src/routes/api/guest/+handler.ts"
+        import { createGuest } from '../../../server/guest'
+
+        export const POST = Run.POST(() => createGuest())
+        ```
+      </TabItem>
+      <TabItem label="Astro">
+        ```ts title="src/pages/api/guest.ts"
+        import { createGuest } from '../../server/guest'
+
+        export const prerender = false
+        export const POST = () => createGuest()
+        ```
+      </TabItem>
+      <TabItem label="Bun.serve">
+        ```ts title="src/index.ts"
+        Bun.serve({
+          routes: {
+            '/api/auth/*': gau.handle,
+            '/api/guest': { POST: () => createGuest() },
+          },
+        })
+        ```
+      </TabItem>
+      <TabItem label="Elysia">
+        ```ts title="src/index.ts"
+        new Elysia()
+          .all('/api/auth/*', ({ request }) => gau.handle(request), { parse: 'none' })
+          .post('/api/guest', () => createGuest())
+          .listen(3000)
         ```
       </TabItem>
     </Tabs>
 
-3. ##### Verify and Redeem Invite
+    Use a long `ttl`, such as a year, so the guest keeps their data for a long time. With `ttl: 0` the session never expires.
 
-    When a user redeems their invite, verify the token, create their account, and immediately issue a session:
+2. ##### Detect guests
 
-    ```ts title="routes/api/redeem-invite/+server.ts"
-    import { auth } from '$lib/server/auth'
-    import { db } from '$lib/server/db'
-    import { UsedInviteTokens } from '$lib/server/db/schema'
+    Read the custom claim with `getServerSession()` and return only what the page needs:
 
-    export async function POST({ request }) {
-      const { token, email } = await request.json()
+    ```ts title="src/server/guest.ts"
+    import { gau } from './auth'
 
-      // Verify the invite token
-      const payload = await auth.verifyJWT<{ purpose?: string, jti?: string }>(token)
-
-      if (payload?.purpose !== 'beta-invite' || !payload.jti)
-        return new Response('Invalid invite token', { status: 400 })
-
-      // Check if token was already used
-      const used = await db.query.UsedInviteTokens.findFirst({
-        where: (t, { eq }) => eq(t.jti, payload.jti),
-      })
-
-      if (used)
-        return new Response('Invite already used', { status: 400 })
-
-      // Check if email already exists
-      const existing = await auth.getUserByEmail(email)
-      if (existing)
-        return new Response('Email already registered', { status: 400 })
-
-      // Create user and mark token as used
-      const newUser = await db.transaction(async (tx) => {
-        await tx.insert(UsedInviteTokens).values({ jti: payload.jti! })
-        return await auth.createUser({ email })
-      })
-
-      // Auto sign-in: issue a session immediately
-      const { cookie } = await auth.issueSession(newUser.id, {
-        data: { inviteRedeemed: true },
-      })
-
-      return new Response(JSON.stringify({ success: true }), {
-        headers: { 'Set-Cookie': cookie },
-      })
+    export async function isGuest(request: Request) {
+      const session = await gau.getServerSession(request)
+      return session?.session?.isGuest === true && !session.accounts?.length
     }
     ```
 
-4. ##### Complete the Profile
+    `gau` is the object from your [framework setup](/integrations/).
 
-    The user is now signed in! Prompt them to complete their profile or link an OAuth provider for easier future logins.
+    The `isGuest` claim stays on the session after the guest links a provider, so also check that the user has no linked accounts.
+
+3. ##### Keep the session alive
+
+    The [middleware](/guides/middleware/) refreshes the session on visits once half of its lifetime has passed.
+
+4. ##### Upgrade the guest
+
+    When the guest wants a full account, call the client's `linkAccount`, for example `auth.linkAccount('github')`. gau links the provider to the guest user and keeps the session. See [Account linking](/guides/account-linking/).
+
+    Calling `signIn` instead signs in to the user that owns the provider account, or creates a new user, and the guest's data stays with the guest user.
+
+    To copy the provider's name to the guest user, set [`linking.updateUserInfoOnLink`](/guides/configuration/#linking), or use the [`onAfterLinkAccount`](/guides/hooks/#onafterlinkaccount) hook.
 </Steps>
 
 ---
 
-## Device / Kiosk Authentication
+## Private beta invites
 
-Authenticate devices that can't perform OAuth flows (IoT devices, kiosks, POS terminals).
+Build a closed beta where people need an invite to join, and sign them in as soon as they redeem it.
 
 <Steps>
-1. ##### Generate a Claim Code
+1. ##### Create invite tokens
 
-    Create a short-lived, human-readable code for the device:
+    Sign invite tokens with `auth.signJWT`. Add a `purpose` claim to tell them apart from your other tokens, and a `jti` to track whether the invite was used:
 
-    ```ts title="devices.ts"
-    export async function generateClaimCode(deviceId: string) {
-      const code = Math.random().toString(36).substring(2, 8).toUpperCase()
-      
-      // Store code -> deviceId mapping with expiration
-      await redis.setex(`claim:${code}`, 300, deviceId) // 5 min expiry
-      
+    ```ts title="src/server/invites.ts"
+    import { auth } from './auth'
+
+    export function createInviteToken() {
+      return auth.signJWT(
+        { purpose: 'beta-invite', jti: crypto.randomUUID() },
+        { ttl: 60 * 60 * 24 * 7 },
+      )
+    }
+    ```
+
+    `auth.verifyJWT` accepts only tokens made by `auth.signJWT`, so a session token can't be used as an invite.
+
+2. ##### Store used invites
+
+    Record each redeemed invite so it can't be used twice:
+
+    <Tabs syncKey="db">
+      <TabItem label="SQLite">
+        ```ts title="src/server/db/schema.ts"
+        import { integer, sqliteTable, text } from 'drizzle-orm/sqlite-core'
+
+        export const UsedInviteTokens = sqliteTable('used_invite_tokens', {
+          jti: text().primaryKey(),
+          usedAt: integer({ mode: 'timestamp' }).$defaultFn(() => new Date()),
+        })
+        ```
+      </TabItem>
+      <TabItem label="PostgreSQL">
+        ```ts title="src/server/db/schema.ts"
+        import { pgTable, text, timestamp } from 'drizzle-orm/pg-core'
+
+        export const UsedInviteTokens = pgTable('used_invite_tokens', {
+          jti: text().primaryKey(),
+          usedAt: timestamp().defaultNow(),
+        })
+        ```
+      </TabItem>
+    </Tabs>
+
+3. ##### Redeem the invite
+
+    Verify the token, mark it as used, create the user and issue a session:
+
+    ```ts title="src/server/invites.ts"
+    import { auth } from './auth'
+    import { db } from './db'
+    import { UsedInviteTokens } from './db/schema'
+
+    export async function redeemInvite(request: Request) {
+      const { token, name } = await request.json()
+
+      const invite = await auth.verifyJWT<{ purpose?: string, jti?: string }>(token)
+      if (invite?.purpose !== 'beta-invite' || !invite.jti)
+        return new Response('This invite isn\'t valid.', { status: 400 })
+
+      const claimed = await db.insert(UsedInviteTokens)
+        .values({ jti: invite.jti })
+        .onConflictDoNothing()
+        .returning()
+      if (claimed.length === 0)
+        return new Response('This invite was already used.', { status: 400 })
+
+      const user = await auth.adapter.createUser({ name })
+      const { cookies } = await auth.issueSession(user.id, { data: { inviteRedeemed: true } })
+
+      return new Response(null, { status: 204, headers: cookies.map((cookie): [string, string] => ['Set-Cookie', cookie]) })
+    }
+    ```
+
+    Call it from a `POST` route such as `/api/redeem-invite`, like the [guest route](#create-a-guest-user), and pass it the request.
+
+    The insert claims the invite in one step, so two requests with the same invite can't both succeed.
+
+4. ##### Add a sign-in method
+
+    The user is signed in but has no way to sign in again after the session ends. Ask them to link a provider with `linkAccount`.
+
+    Don't store an email address the user typed as their email unless you verified it. To sign people in by email, use the [Email](/providers/email/) provider.
+</Steps>
+
+---
+
+## Device and kiosk sign-in
+
+Sign in devices that can't open a browser, such as kiosks and point-of-sale terminals. A signed-in user enters a code shown on the device, and your server sends the device a session token.
+
+These examples use a Redis client named `redis` to store codes for five minutes. Any store with expiring keys works.
+
+<Steps>
+1. ##### Show a claim code
+
+    Create a short random code for the device:
+
+    ```ts title="src/server/devices.ts"
+    import { redis } from './redis'
+
+    const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+
+    export async function createClaimCode(deviceId: string) {
+      const bytes = crypto.getRandomValues(new Uint8Array(8))
+      const code = Array.from(bytes, byte => ALPHABET[byte % ALPHABET.length]).join('')
+      await redis.set(`claim:${code}`, deviceId, { EX: 300 })
       return code
     }
     ```
 
-2. ##### User Claims the Device
+2. ##### Claim the device
 
-    The user enters the code on your web app (where they're already authenticated):
+    The user enters the code in your app while signed in:
 
-    ```ts title="routes/api/claim-device/+server.ts"
-    export async function POST({ request, locals }) {
-      const session = await locals.getSession()
-      if (!session?.user)
-        return new Response('Unauthorized', { status: 401 })
+    ```ts title="src/server/devices.ts"
+    import { auth, gau } from './auth'
+    import { redis } from './redis'
+
+    export async function claimDevice(request: Request) {
+      const session = await gau.getSession(request)
+      if (!session.user)
+        return new Response('Sign in to claim a device.', { status: 401 })
 
       const { code } = await request.json()
-      const deviceId = await redis.get(`claim:${code}`)
-      
+      const deviceId = await redis.getDel(`claim:${code}`)
       if (!deviceId)
-        return new Response('Invalid or expired code', { status: 400 })
+        return new Response('This code is wrong or has expired.', { status: 400 })
 
-      // Issue a long-lived session for the device
       const { token } = await auth.issueSession(session.user.id, {
-        data: { deviceId, isDevice: true },
-        ttl: 60 * 60 * 24 * 365, // 1 year
+        data: { deviceId },
+        ttl: 60 * 60 * 24 * 365,
       })
+      await notifyDevice(deviceId, token)
 
-      // Delete the claim code
-      await redis.del(`claim:${code}`)
-
-      // Send token to device via your preferred method
-      await notifyDevice(deviceId, { token })
-
-      return new Response(JSON.stringify({ success: true }))
+      return new Response(null, { status: 204 })
     }
     ```
 
-3. ##### Device Uses Token
+    Call it from a `POST` route such as `/api/claim-device`, like the [guest route](#create-a-guest-user), and pass it the request.
 
-    The device stores the token and uses it for all API requests:
+    `notifyDevice` stands for however your server reaches the device.
+
+3. ##### Use the token on the device
+
+    The device stores the token and sends it with each request:
 
     ```ts
-    fetch('https://api.example.com/data', {
-      headers: { Authorization: `Bearer ${storedToken}` }
+    await fetch('https://api.example.com/data', {
+      headers: { Authorization: `Bearer ${token}` },
     })
     ```
+
+    `auth.revokeSessions(userId)` also ends device sessions, because they belong to the user.
 </Steps>
 
 ---
 
-## JWT Configuration
+## JWT configuration
 
-You can configure JWT behavior globally in `createAuth`:
+Configure how sessions are signed with `jwt` in `createAuth`:
 
-```ts title="auth.ts"
+```ts title="src/server/auth.ts"
+import { createAuth } from '@rttnd/gau'
+
 export const auth = createAuth({
-  // ...
+  // adapter and providers
   jwt: {
-    secret: process.env.AUTH_SECRET,
-    algorithm: 'ES256', // or 'HS256'
-    ttl: 3600 * 24 * 7, // Default: 7 days
-    iss: 'my-app',      // Issuer claim
-    aud: 'my-audience', // Audience claim
+    secret: process.env.AUTH_SECRET!,
+    algorithm: 'HS256',
+    iss: 'my-app',
+    aud: 'my-audience',
   },
+  session: { ttl: 60 * 60 * 24 * 7 },
 })
 ```
 
-The `issueSession` method respects these defaults but allows per-call overrides via the `ttl` option.
-
-See the [`jwt`](/guides/configuration#jwt) option in the configuration guide for more details.
+The example shows the default algorithm and session lifetime. `issueSession` uses [`session.ttl`](/guides/configuration/#sessionttl) unless you override it. `refreshSession` keeps the original session's lifetime by default.

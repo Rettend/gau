@@ -1,18 +1,18 @@
 import type { MarkoAuthValue } from "@rttnd/gau/client/marko";
+import { GauClientError } from "@rttnd/gau/client/marko";
 import { providers } from "../providers";
 
-export interface Input { auth: MarkoAuthValue; }
+export interface Input { auth: MarkoAuthValue; lastUsedProvider?: string | null; }
 
 <const/session=input.auth.session>
-<const/linked=session.accounts?.map(account => account.provider) ?? []>
-<const/available=(session.providers ?? []).filter(provider => !linked.includes(provider))>
+<const/available=(session.user ? session.linkProviders : session.providers)>
 <let/busy=false>
 <let/error="">
 <const/run=async (action: () => Promise<void>) => {
   busy = true;
   error = "";
   try { await action(); }
-  catch { error = "Could not update the session. Try again."; }
+  catch (cause) { error = cause instanceof GauClientError ? cause.message : "Could not update the session. Try again."; }
   finally { busy = false; }
 }>
 
@@ -30,14 +30,14 @@ export interface Input { auth: MarkoAuthValue; }
     <section class="space-y-3">
       <h3 class="text-lg tracking-wider">Linked Accounts</h3>
       <div class="flex flex-wrap gap-4">
-        <for|provider| of=linked by=(provider) => provider>
+        <for|account| of=session.accounts ?? [] by=(account) => account.provider>
+          <const/provider=account.provider>
           <div class="px-4 py-2 border border-emerald-900/30 rounded bg-zinc-800 flex gap-3 items-center">
             <span aria-hidden="true" class=[providers[provider]?.icon, "size-5"]></span>
             <span>${providers[provider]?.label ?? provider}</span>
             <button
               aria-label=`Unlink ${providers[provider]?.label ?? provider}`
-              title=(linked.length === 1 ? "Keep at least one linked account" : "Unlink account")
-              disabled=busy || linked.length === 1
+              disabled=busy || !account.canUnlink
               class="i-ph:x-bold transition-colors hover:text-red-400 disabled:opacity-30"
               onClick() { run(() => input.auth.unlinkAccount(provider)); }
             ></button>
@@ -55,6 +55,9 @@ export interface Input { auth: MarkoAuthValue; }
             class="px-4 py-2 border border-emerald-900/30 rounded bg-zinc-800 flex gap-2 items-center transition-colors hover:border-emerald-800/50 hover:bg-zinc-700">
             <span aria-hidden="true" class=[providers[provider]?.icon, "size-5"]></span>
             <span>${providers[provider]?.label ?? provider}</span>
+            <if=!session.user && input.lastUsedProvider === provider>
+              <span class="example-badge">Last used</span>
+            </if>
           </a>
         </for>
       </div>

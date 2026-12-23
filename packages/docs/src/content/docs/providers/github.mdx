@@ -3,51 +3,58 @@ title: GitHub
 description: How to set up GitHub as an OAuth provider with gau.
 ---
 
-### Resources
+## Create an OAuth app
 
-- [GitHub OAuth App Docs](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/creating-an-oauth-app)
-- [GitHub OAuth App Settings](https://github.com/settings/developers)
+Create an OAuth app in your [GitHub developer settings](https://github.com/settings/developers). GitHub's guide: [Creating an OAuth app](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/creating-an-oauth-app).
 
-### Environment variables
+An OAuth app has a single callback URL, so create one app for development and another for production.
+
+## Callback URL
+
+Set the app's "Authorization callback URL" to:
+
+```txt
+https://example.com/api/auth/callback/github
+```
+
+Replace `https://example.com` with your app's public origin (your `baseURL`, or the request's origin when `baseURL` isn't set). `/api/auth` is the default `basePath`; if you changed it, use your own path.
+
+## Configure
 
 ```txt title=".env"
 GITHUB_CLIENT_ID=
 GITHUB_CLIENT_SECRET=
 ```
 
-### Callback URL
-
-GitHub doesn't allow configuring multiple callback URLs for an OAuth App, so create multiple OAuth Apps for development and production.
-
-```
-/api/auth/callback/github
-```
-
-### Config
-
-The `user:email` scope is requested by default to retrieve the user's email address.
-
 ```ts title="auth.ts"
 import process from 'node:process'
-import { createAuth } from '@rttnd/gau/core'
+import { createAuth } from '@rttnd/gau'
+import { MemoryAdapter } from '@rttnd/gau/adapters/memory'
 import { GitHub } from '@rttnd/gau/oauth'
 
 export const auth = createAuth({
+  adapter: MemoryAdapter(), // Use a persistent adapter in production.
+  jwt: { secret: process.env.AUTH_SECRET! },
   providers: [
     GitHub({
-      clientId: process.env.GITHUB_CLIENT_ID,
-      clientSecret: process.env.GITHUB_CLIENT_SECRET,
+      clientId: process.env.GITHUB_CLIENT_ID!,
+      clientSecret: process.env.GITHUB_CLIENT_SECRET!,
     }),
   ],
 })
 ```
 
-### Provider params
+## Options
 
-#### params
+- `clientId` and `clientSecret` (required): the credentials from the app you created.
+- `id`: the provider ID, used in routes, clients and stored accounts. The default is `'github'`. To use GitHub with two sets of options, add it twice with different IDs; see [One provider with several configurations](/guides/configuration/#one-provider-with-several-configurations).
+- `scopes`: the scopes to request. The default is `['read:user', 'user:email']`. Setting `scopes` replaces the default list, so include every scope you need.
+- `redirectUri`: the full callback URL to send to GitHub. By default gau builds it from `baseURL` (or the request's origin) and `basePath`, as shown above. Set it only when the provider must use a different URL.
+- `params`: extra query parameters added to the authorization URL.
+- `linkOnly`: set to `true` to allow GitHub only for [linking](/guides/account-linking/) to a signed-in user, not for sign-in.
 
-> Type: `Record<string, string>`
->
-> Default: —
+## Email and tokens
 
-Extra query params appended to the authorization URL.
+gau reads the user's email addresses from GitHub and uses the primary address if it is verified, otherwise the first verified address. That email counts as verified for [account linking](/guides/account-linking/). If GitHub returns no verified address, gau uses the public profile email, if any, and treats it as unverified.
+
+The GitHub provider can't refresh access tokens. `auth.getAccessToken(userId, 'github')` returns the stored token until it expires, then `null`.

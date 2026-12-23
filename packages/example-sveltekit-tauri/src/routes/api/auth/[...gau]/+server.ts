@@ -1,4 +1,3 @@
-import { auth } from '$lib/server/auth'
-import { SvelteKitAuth } from '@rttnd/gau/sveltekit'
+import { gau } from '$lib/server/auth'
 
-export const { GET, POST, OPTIONS } = SvelteKitAuth(auth)
+export const { GET, POST, OPTIONS } = gau

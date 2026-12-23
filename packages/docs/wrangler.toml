@@ -1,6 +1,0 @@
-name = "gau-docs"
-compatibility_date = "2025-04-01"
-routes = [ { pattern = "gau.rettend.me", custom_domain = true } ]
-
-[assets]
-directory = "./dist"

@@ -1,5 +1,4 @@
-import type { Auth } from '@rttnd/gau'
-import { getSessionTokenFromRequest, toClientSession } from '@rttnd/gau'
+import type { createWebAuth } from '@rttnd/gau'
 
 function escape(value: string) {
   return value.replace(
@@ -8,21 +7,19 @@ function escape(value: string) {
   )
 }
 
-export function createPages(auth: Auth, framework: 'bun' | 'elysia') {
-  return async (request: Request) => {
+export function createPages(
+  gau: Pick<ReturnType<typeof createWebAuth>, 'getSession' | 'refresh'>,
+  framework: 'bun' | 'elysia',
+) {
+  return (request: Request) => gau.refresh(request, async () => {
     const url = new URL(request.url)
     const path = url.pathname
     if (!['/', '/account', '/protected', '/auth/error'].includes(path))
       return new Response('Not found', { status: 404 })
 
-    const { token } = getSessionTokenFromRequest(request)
-    const serverSession = token ? await auth.validateSession(token) : null
-    if ((path === '/account' || path === '/protected') && !serverSession?.user)
+    const session = await gau.getSession(request)
+    if ((path === '/account' || path === '/protected') && !session.user)
       return Response.redirect(new URL('/', url), 302)
-    const session = {
-      ...toClientSession(serverSession ?? { user: null, session: null }),
-      providers: [...auth.providerMap.keys()],
-    }
     const title =
       path === '/account'
         ? 'Your account'
@@ -70,5 +67,5 @@ ${path === '/auth/error' ? '' : '<script type="module" src="/client.js"></script
         headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
       },
     )
-  }
+  })
 }

@@ -1,38 +1,27 @@
-# sv
+# Gau with SvelteKit and Tauri desktop
 
-Everything you need to build a Svelte project, powered by [`sv`](https://github.com/sveltejs/cli).
+The app opens your system browser for GitHub, Google or Microsoft sign-in. The provider redirects to the SvelteKit server, which returns a one-time code to `gau://oauth/callback`. The app exchanges the code for a session.
 
-## Creating a project
+Install the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/), [build the workspace](../../README.md#examples) and build the ChatGPT bindings from the repository root:
 
-If you're seeing this, you've probably already done this step. Congrats!
-
-```bash
-# create a new project in the current directory
-npx sv create
-
-# create a new project in my-app
-npx sv create my-app
+```sh
+bun run --cwd packages/tauri-plugin-gau-chatgpt build
 ```
 
-## Developing
+Copy `.env.example` to `.env` in this directory.
 
-Once you've created a project and installed dependencies with `npm install` (or `pnpm install` or `yarn`), start a development server:
+- Set `AUTH_SECRET` to a random secret of at least 32 bytes.
+- Set `TURSO_DB_URL=file:local.db` and leave `TURSO_AUTH_TOKEN` empty for local SQLite, or provide a Turso development database URL and token.
+- Set `PUBLIC_API_URL=http://localhost:4173/api/auth`. The Tauri CLI starts the SvelteKit dev server on port 4173.
+- Add your OAuth credentials. Register `http://localhost:4173/api/auth/callback/github` for GitHub, or replace `github` with `google` or `microsoft`.
 
-```bash
-npm run dev
+Run these commands from this directory:
 
-# or start the server and open the app in a new browser tab
-npm run dev -- --open
+```sh
+bun run db:push
+bun run tauri dev
 ```
 
-## Building
+Sign in and allow the browser to reopen the app. A packaged app needs a hosted SvelteKit backend. Set `PUBLIC_API_URL` to its HTTPS URL including `/api/auth`, and register the matching provider callbacks before building.
 
-To create a production version of your app:
-
-```bash
-npm run build
-```
-
-You can preview the production build with `npm run preview`.
-
-> To deploy your app, you may need to install an [adapter](https://svelte.dev/docs/kit/adapters) for your target environment.
+**Connect ChatGPT** uses the [native ChatGPT plugin](../tauri-plugin-gau-chatgpt) independently of your app session. Leave `PUBLIC_API_URL` unset to skip app authentication.

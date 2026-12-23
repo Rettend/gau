@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
 import { MemoryAdapter } from '../../src/adapters/memory'
-import { createAuthClient } from '../../src/client/vanilla'
-import { createAuth, createHandler } from '../../src/core'
+import { createAuthClient, ErrorCodes, GauClientError } from '../../src/client/vanilla'
+import { createAuth, createHandler } from '../../src'
 import { Email, renderEmail } from '../../src/email'
-import * as runtime from '../../src/runtimes/tauri'
+import * as tauriRuntime from '../../src/runtimes/tauri'
 import * as token from '../../src/client/token'
+import { signedIn } from './sessions'
 
 afterEach(() => {
   vi.restoreAllMocks()
@@ -23,10 +24,12 @@ describe('email client', () => {
     })
     const auth = createAuth({
       adapter: MemoryAdapter(),
-      jwt: { algorithm: 'HS256', secret: 'secret' },
+      baseURL: 'https://app.example.com',
+      jwt: { algorithm: 'HS256', secret: 'test-auth-secret-at-least-32-bytes' },
       providers: [
         Email({
           from: 'app@example.com',
+          rateLimit: { total: 100 },
           send: async () => {},
           render: (context) => {
             code = context.code!
@@ -62,7 +65,7 @@ describe('email client', () => {
   })
 
   it('uses token sessions directly in Tauri without an OAuth redirect', async () => {
-    vi.spyOn(runtime, 'isTauri').mockReturnValue(true)
+    vi.spyOn(tauriRuntime, 'isTauri').mockReturnValue(true)
     const store = vi.spyOn(token, 'storeSessionToken').mockImplementation(() => {})
     const fetch = vi
       .spyOn(globalThis, 'fetch')
@@ -75,12 +78,64 @@ describe('email client', () => {
         }),
       )
       .mockResolvedValueOnce(Response.json({ status: 'authenticated', token: 'session-token' }))
-      .mockResolvedValueOnce(Response.json({ user: { id: 'user' }, session: { sub: 'user' }, accounts: [] }))
+      .mockResolvedValueOnce(Response.json(signedIn('user')))
     const client = createAuthClient({ baseUrl: 'https://app.example.com/api/auth' })
     const result = await client.signIn('email', { email: 'user@example.com' })
     expect(JSON.parse(fetch.mock.calls[0]![1]!.body as string).session).toBe('token')
     const completed = await client.signIn('email', { challengeId: result.challengeId, code: '123456' })
     expect(completed).toEqual({ status: 'authenticated' })
-    expect(store).toHaveBeenCalledWith('session-token')
+    expect(store).toHaveBeenCalledWith('session-token', 'https://app.example.com/api/auth', undefined)
+  })
+})
+
+describe('after the server accepted a change', () => {
+  const baseUrl = 'https://app.example.com/api/auth'
+  const challenge = () =>
+    Response.json({
+      status: 'verification-required',
+      challengeId: 'id',
+      expiresAt: Date.now() + 600000,
+      retryAfter: 60,
+    })
+  const offline = () => Promise.reject(new TypeError('offline'))
+
+  it.each([
+    ['a sign-in code with cookies', 'cookie', false],
+    ['a link code', 'cookie', true],
+    ['a sign-in code for a token', 'token', false],
+  ] as const)('resolves %s when the session read fails', async (_name, strategy, linking) => {
+    vi.spyOn(token, 'storeSessionToken').mockImplementation(() => {})
+    vi.spyOn(globalThis, 'fetch')
+      .mockImplementation(offline)
+      .mockResolvedValueOnce(challenge())
+      .mockResolvedValueOnce(
+        Response.json({ status: 'authenticated', ...(strategy === 'token' && { token: 'session-token' }) }),
+      )
+    const client = createAuthClient({ baseUrl, strategy })
+    const action = linking ? client.linkAccount : client.signIn
+    const { challengeId } = await action('email', { email: 'user@example.com' })
+    await expect(action('email', { challengeId, code: '123456' })).resolves.toEqual({ status: 'authenticated' })
+    expect(client.sessionError).toMatchObject({ code: 'NETWORK_ERROR' })
+  })
+
+  it('resolves an unlink when the session read fails', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(offline).mockResolvedValueOnce(new Response())
+    const client = createAuthClient({ baseUrl })
+    await expect(client.unlinkAccount('github')).resolves.toBeUndefined()
+    expect(client.sessionError).toMatchObject({ code: 'NETWORK_ERROR' })
+  })
+
+  it('still rejects when the new token cannot be saved', async () => {
+    vi.spyOn(token, 'storeSessionToken').mockImplementation(() => {
+      throw new GauClientError(ErrorCodes.TOKEN_STORAGE_FAILED)
+    })
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(challenge())
+      .mockResolvedValueOnce(Response.json({ status: 'authenticated', token: 'session-token' }))
+    const client = createAuthClient({ baseUrl, strategy: 'token' })
+    const { challengeId } = await client.signIn('email', { email: 'user@example.com' })
+    await expect(client.signIn('email', { challengeId, code: '123456' })).rejects.toMatchObject({
+      code: 'TOKEN_STORAGE_FAILED',
+    })
   })
 })

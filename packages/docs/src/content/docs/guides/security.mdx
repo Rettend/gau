@@ -1,82 +1,108 @@
 ---
 title: Security
-description: Security best practices when using gau.
+description: The checks gau runs on requests, redirects, cookies and tokens, and what you configure for them.
 ---
 
-import Aside from 'starlight-plugin-icons/components/Aside.astro'
+import { Aside } from '@/components'
 
-This guide explains `gau`'s security features.
+## Origin check
 
-## Host Validation
+gau checks the `Origin` header on every `POST` request to its routes. A request passes when its origin is trusted, and otherwise fails with `403 FORBIDDEN`. A `POST` request without an `Origin` header also fails. This stops other sites from signing your users out, unlinking their accounts or sending sign-in emails in their name.
 
-To protect against common web vulnerabilities, `gau` uses the `trustHosts` option to validate where requests are coming from and where users are being sent. This is a critical defense against both CSRF and Open Redirect attacks.
+These origins are trusted:
 
-This is configured via the `trustHosts` option in `createAuth`.
+- The app's own origin: the origin of [`baseURL`](/guides/configuration/#baseurl), or of the request when `baseURL` isn't set.
+- In [development](/guides/configuration/#development), `http://localhost`, `http://127.0.0.1` and `http://[::1]` on any port.
+- Every origin listed in [`trustedOrigins`](/guides/configuration/#trustedorigins).
 
-### Open Redirect Prevention
+If your frontend runs on another origin, or in a Tauri webview, add that origin to `trustedOrigins`:
 
-After login, you might want to send users to a specific page using the `redirectTo` parameter. Without validation, an attacker could trick users into being redirected to a phishing site.
+```ts
+trustedOrigins: ['https://app.example.com', 'tauri://localhost'],
+```
 
-`gau` checks that the `redirectTo` URL points to a hostname in your `trustHosts` list. If it doesn't match, the redirect is blocked.
+The same list decides which origins receive CORS headers and which absolute URLs are accepted as redirect targets.
 
-<Aside type="note">
-  Client-side integrations automatically set `redirectTo` to their URL. You just need to whitelist the hostnames on the server's `createAuth` config.
-</Aside>
+`POST /token` is exempt from the Origin check so that native and command-line clients, which often send no `Origin` header, can exchange their sign-in code. That route sets no cookies and only works with the PKCE verifier of the sign-in it completes.
 
-### CSRF Protection
+Three cases have stricter rules:
 
-A malicious site could try to make requests to your auth endpoints on behalf of a logged-in user. `gau` prevents this by checking the `Origin` header on all `POST` requests (like `/api/auth/signout`). Only requests from hosts in your `trustHosts` list are allowed.
+- `POST /link/:provider`, the confirmation form gau shows before linking from a link handed over by another app, only accepts the app's own origin.
+- A sign-in or link started with `?redirect=false` (which returns the provider URL as JSON) is refused when the browser sends a session cookie from another site. An origin passes only when it is listed in `trustedOrigins` and `cors` isn't `false`.
+- `GET /link/:provider` with a session cookie works from your app's own origin, a bookmark or a typed URL. From another subdomain it works only if `trustedOrigins` lists a web origin besides the app's own. Anything else gets `FORBIDDEN`. Links started with a bearer token aren't affected.
 
-### Configuration
+## Redirects
 
--   **Default behavior**: By default, `trustHosts` is an empty array (`[]`), which means `gau` will only allow requests and redirects that originate from or point to the same host as your application.
+After a sign-in, gau sends the user to the `redirectTo` URL the client asked for. To keep attackers from sending users to their own sites, gau accepts only:
 
-    <Aside type="note">
-    In development, `localhost` and `127.0.0.1` are automatically trusted.
-    </Aside>
+- paths on the same site that start with a single `/`, such as `/dashboard`,
+- absolute `http` or `https` URLs on a trusted origin,
+- URLs with a custom scheme listed in [`redirectSchemes`](/guides/configuration/#redirectschemes), such as `myapp://oauth/callback`,
+- `tauri://` URLs whose origin is listed in `trustedOrigins`,
+- with [`allowLoopbackRedirects`](/guides/configuration/#allowloopbackredirects), loopback URLs with an explicit port: `http://127.0.0.1:<port>` or `http://[::1]:<port>`.
 
--   **Configuring specific hosts**: When your frontend and backend are on different domains, or you need to redirect to a subdomain, you must add those hosts to the list.
+Any program on the user's device can register a custom scheme or listen on a local port, so set `redirectSchemes` and `allowLoopbackRedirects` only if you ship an app that needs them.
 
-    ```ts
-    trustHosts: [
-      'app.example.com',  // Production frontend
-      'tauri.localhost',  // Production Tauri app
-    ]
-    ```
+Anything else fails with `INVALID_REDIRECT_URL`. `javascript:`, `data:`, `vbscript:`, `blob:` and `file:` URLs are always refused. A sign-out `redirectTo` must stay on the app's own origin.
 
--   **Trust all hosts (`'all'`)**: This setting disables host validation and is **not recommended for production**.
+Clients can't choose the provider callback URL either. gau always uses the provider's `redirectUri`, or `{basePath}/callback/{provider}` on your app's origin.
 
-In addition to `trustHosts`, `gau` also uses a temporary state-based CSRF token (`__gau-csrf-token` cookie) during the OAuth flow itself. This ensures that the user who starts the authentication process is the same one who finishes it, providing an extra layer of security against CSRF during login.
+When you build your own error page or redirect from a query parameter, pass the value through `safeRedirect` from `@rttnd/gau`. It returns `/` for anything that isn't a safe path. See [Error handling](/guides/error-handling/#creating-an-error-page).
+
+## OAuth sign-in state
+
+When a sign-in starts, gau saves its state, PKCE verifier, nonce and redirect target in a signed `HttpOnly` cookie, which ties the callback to the browser that started it. The callback fails with `CSRF_INVALID` when the cookie is missing, has been tampered with, or doesn't match the provider's `state`. The cookie expires after 10 minutes and is deleted when the callback uses it.
+
+Each sign-in has its own cookie, so a user can finish sign-ins in two tabs in any order. gau keeps at most three unfinished sign-ins per browser and removes all of them on sign-out.
 
 ## PKCE
 
-OAuth 2.1 added PKCE to ensure that the client asking for the token is the same client that initiated the login flow. `gau` implements this in two layers, for both web and native apps.
+gau uses PKCE in two places.
 
-### Server-to-Provider PKCE
+### Between gau and the provider
 
-`gau` automatically uses PKCE when communicating with OAuth providers.
+For OAuth 2.0 and OIDC providers, the gau server creates a `code_verifier`, sends its hash (the `code_challenge`) with the authorization request, and sends the verifier when it exchanges the provider's code for tokens. You don't configure this.
 
-1.  The `gau` server generates a `code_verifier` and `code_challenge`.
-2.  It sends the `code_challenge` to the provider during the authorization request.
-3.  When exchanging the provider's authorization code for tokens, it sends the `code_verifier`.
+### Between your app and gau
 
-### Client-to-Server PKCE (Native Apps)
+A deep link such as `myapp://oauth/callback` can be caught by another app on the same device. So gau never puts a session token in that link. Instead:
 
-Deep links (like `my-app://callback`) can potentially be intercepted by other apps on the device. To prevent this, `gau` adds another PKCE layer between your app and the server:
+1. The app creates a `code_verifier` and sends its S256 `code_challenge` when it starts the sign-in.
+2. After the provider sends the user back, gau redirects to the app with a one-time code. The code expires after 60 seconds.
+3. The app sends JSON `{ code, codeVerifier }` to `POST /token`.
+4. gau checks that the verifier matches the challenge and only then returns a session token. Each code works once.
 
-1.  **Initiation**: The Tauri app generates a `code_verifier` and `code_challenge`. It sends the `code_challenge` to the `gau` server when starting the sign-in.
-2.  **Callback**: After authenticating with the provider, the `gau` server issues a short-lived **Auth Code** (instead of a session token) and redirects back to the app via deep link.
-3.  **Exchange**: The app intercepts the deep link, extracts the Auth Code, and sends it along with the original `code_verifier` to the server's `/token` endpoint.
-4.  **Validation**: The server verifies the Auth Code and checks that the `code_verifier` matches the initial challenge. Only then is a session token issued.
+An app that intercepts the link doesn't have the verifier, so it can't redeem the code. gau's browser and Tauri clients do all of this. If you write your own client, the verifier must be 43 to 128 characters from `A-Z`, `a-z`, `0-9`, `-`, `.`, `_` and `~` (RFC 7636), and the challenge is its SHA-256 hash, base64url-encoded without padding.
 
-This way, even if another app intercepts the deep link, it can't get a session token because it doesn't have the secret `code_verifier`.
+## Secure cookie defaults
 
-## Secure Cookie Defaults
+gau sets the session cookie with these attributes:
 
-`gau` applies safe defaults to the session cookie (`__gau-session-token`):
+- `HttpOnly`: page scripts can't read it. You can turn this off for the session cookie with `cookies.httpOnly`. gau's other cookies are always `HttpOnly`.
+- `Secure`: outside development, the cookie is only sent over HTTPS. In development it isn't `Secure`, so it works on `http://localhost`.
+- `SameSite=Lax`: the browser sends it on normal navigation to your site, but not on cross-site requests such as a form posted from another site.
+- `Path=/`.
 
--   **`httpOnly: true`**: JavaScript can't read the cookie, protecting against XSS attacks.
--   **`secure: true`**: The cookie is only sent over HTTPS.
--   **`sameSite: 'lax'`**: Protects against most CSRF attacks while still working with normal navigation.
+With `sameSite: 'none'`, the cookie is always `Secure`, even in development.
 
-You can customize these settings via the [`cookies`](/guides/configuration#cookies) option, for example, to enforce `'strict'` same-site policies if your application's flow allows for it. 
+The cookie names depend on these attributes:
+
+| Situation | Session cookie | Sign-in state cookie |
+| --- | --- | --- |
+| Outside development, with `Secure`, no `Domain` and `Path=/` (the default) | `__Host-gau-session` | `__Host-gau-oauth-transaction-<id>` |
+| `Secure` with a `Domain` | `__Secure-gau-session-token` | `__Secure-gau-oauth-transaction-<id>` |
+| Any other case, including development with the default options | `__gau-session-token` | `__gau-oauth-transaction-<id>` |
+
+The `__Host-` prefix makes the browser refuse the cookie unless it is `Secure`, has no `Domain` and uses `Path=/`, so a sibling subdomain can't set it for your app.
+
+Change the attributes with the [`cookies`](/guides/configuration/#cookies) option. To read the session cookie yourself, get its name with `cookieName(auth, 'session')` instead of hardcoding it.
+
+## Bearer tokens
+
+By default a browser client that uses token sessions keeps the token in `localStorage`, where any script on the page can read it. Use cookie sessions for web apps where you can, and keep third-party scripts off pages that hold a token.
+
+The client's `fetch` helper only attaches the token to requests for the auth server's origin and the origins you list in its `fetchOrigins` option.
+
+<Aside type="caution">
+  Signing out with a bearer token removes the token from the client, but a copy of it stays valid on the server. Unless [`session.refresh`](/guides/configuration/#session) is `false`, whoever has a copy can keep renewing it past its original expiry. To end every copy, [revoke the user's sessions](/guides/session-management/#revoking-sessions).
+</Aside>

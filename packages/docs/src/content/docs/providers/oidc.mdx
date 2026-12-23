@@ -1,0 +1,222 @@
+---
+title: OIDC and OAuth 2.0
+description: Connect a generic OpenID Connect or OAuth 2.0 provider, or write your own.
+---
+
+Use `OIDC` for an identity provider that supports OpenID Connect discovery. Use `OAuth2` for an OAuth 2.0 provider that has a userinfo endpoint but no OpenID Connect. If neither fits, [write a custom provider](#write-a-custom-provider).
+
+## Callback URL
+
+Register this URL with the identity provider:
+
+```txt
+https://example.com/api/auth/callback/oidc
+```
+
+The last segment is the provider's ID: `oidc` for `OIDC` and `oauth2` for `OAuth2` unless you set `id`. Replace `https://example.com` with your app's public origin (your `baseURL`, or the request's origin when `baseURL` isn't set). `/api/auth` is the default `basePath`.
+
+## OpenID Connect
+
+```ts title="auth.ts"
+import process from 'node:process'
+import { createAuth } from '@rttnd/gau'
+import { DrizzleAdapter } from '@rttnd/gau/adapters/drizzle'
+import { OIDC } from '@rttnd/gau/oauth'
+import { db } from './db'
+import { Accounts, Users, Verification } from './schema'
+
+export const auth = createAuth({
+  adapter: DrizzleAdapter(db, { users: Users, accounts: Accounts, verification: Verification }),
+  jwt: { secret: process.env.AUTH_SECRET! },
+  providers: [
+    OIDC({
+      id: 'company',
+      issuer: 'https://identity.example.com',
+      clientId: process.env.OIDC_CLIENT_ID!,
+      clientSecret: process.env.OIDC_CLIENT_SECRET!,
+    }),
+  ],
+})
+```
+
+gau loads `<issuer>/.well-known/openid-configuration` and checks that it returns the same `issuer`. It verifies the ID token's signature, nonce and times, allowing 60 seconds of clock difference between your server and the issuer.
+
+Options:
+
+- `issuer` (required): the issuer URL. It must use HTTPS.
+- `clientId` (required).
+- `clientSecret`: leave it out for a public client.
+- `tokenEndpointAuthMethod`: how the client authenticates at the token endpoint. The default is `'client_secret_basic'` with a `clientSecret` and `'none'` without one. You can also set `'client_secret_post'`. The issuer's discovery document must list the method.
+- `id`: the provider ID, used in routes and `signIn()`. The default is `'oidc'`.
+- `scopes`: the default is `['openid', 'profile', 'email']`. Your list must include `openid`.
+- `signingAlgorithms`: the ID token algorithms to accept. The default is `['RS256']`. You can allow `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512` and `EdDSA`. The discovery document can't add to this list.
+- `redirectUri`, `params`, `linkOnly` and `allowEmailAutoLink: false`, as described [below](#shared-options).
+- `fetch`: a custom `fetch` function for requests to the issuer.
+
+The user's profile comes from the ID token. When it lacks a name, picture or email that your scopes ask for, gau reads the rest from the issuer's userinfo endpoint. The account ID is a SHA-256 hash of the issuer and `sub`, so changing `issuer` never matches users from another issuer. `name`, `email` and `picture` fill the profile. The email counts as verified only when the `email_verified` claim for that address is `true`.
+
+## OAuth 2.0
+
+```ts title="auth.ts"
+import process from 'node:process'
+import { createAuth } from '@rttnd/gau'
+import { MemoryAdapter } from '@rttnd/gau/adapters/memory'
+import { OAuth2 } from '@rttnd/gau/oauth'
+
+export const auth = createAuth({
+  adapter: MemoryAdapter(), // Use a persistent adapter in production.
+  jwt: { secret: process.env.AUTH_SECRET! },
+  providers: [
+    OAuth2({
+      id: 'example',
+      clientId: process.env.OAUTH_CLIENT_ID!,
+      clientSecret: process.env.OAUTH_CLIENT_SECRET!,
+      authorizationEndpoint: 'https://identity.example.com/authorize',
+      tokenEndpoint: 'https://identity.example.com/token',
+      userinfoEndpoint: 'https://identity.example.com/userinfo',
+      scopes: ['profile', 'email'],
+      mapProfile: (profile) => {
+        if (typeof profile.id !== 'string' || !profile.id)
+          throw new Error('Missing account ID')
+        return {
+          id: profile.id,
+          name: typeof profile.name === 'string' ? profile.name : '',
+          email: typeof profile.email === 'string' ? profile.email : null,
+          emailVerified: profile.email_verified === true,
+          avatar: null,
+          raw: { ...profile },
+        }
+      },
+    }),
+  ],
+})
+```
+
+`OAuth2` uses the authorization code flow with S256 PKCE. After the token exchange, it calls the userinfo endpoint with the access token and passes the JSON response to `mapProfile`.
+
+Options:
+
+- `clientId` (required), `clientSecret` and `tokenEndpointAuthMethod`, as for `OIDC`.
+- `authorizationEndpoint`, `tokenEndpoint` and `userinfoEndpoint` (required). Each must be an HTTPS URL.
+- `mapProfile` (required): turns the userinfo response into a profile. Return the provider's stable account ID as `id`, and set `emailVerified` to `true` only when the provider confirms the email. Adapt the field names to the provider's actual response.
+- `id`: the default is `'oauth2'`.
+- `scopes`: the default is an empty list, which sends no `scope` parameter.
+- `redirectUri`, `params`, `linkOnly`, `allowEmailAutoLink: false` and `fetch`, as for `OIDC`.
+
+## Shared options
+
+- `redirectUri`: the full callback URL to send to the provider. By default gau builds it as shown in [Callback URL](#callback-url).
+- `params`: extra query parameters for the authorization URL. They can't replace the parameters gau sets, such as `client_id`, `redirect_uri`, `scope`, `state` or `code_challenge`.
+- `linkOnly`: set to `true` to allow this provider only for [linking](/guides/account-linking/) to a signed-in user.
+- `allowEmailAutoLink: false`: stop this provider's sign-ins from linking to existing users by email, even when `linking.byVerifiedEmail` is on.
+
+When the provider returns a refresh token, `auth.getAccessToken()` uses it to replace an expired access token. See [refresh tokens](/guides/refresh-tokens/).
+
+## Write a custom provider
+
+A provider is an object with an `id`, a `kind`, and two methods:
+
+- `getAuthorizationUrl(context)` returns the URL to send the user to.
+- `validateCallback(context)` runs when the user comes back. It exchanges the code and returns `{ tokens, user }`.
+
+This OAuth 2.0 provider uses PKCE and returns the plain `OAuthTokens` object gau stores:
+
+```ts title="example-provider.ts"
+import type { AuthUser, OAuth2Provider, OAuthTokens } from '@rttnd/gau/oauth'
+
+async function s256(verifier: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))
+  return btoa(String.fromCharCode(...new Uint8Array(digest)))
+    .replaceAll('+', '-')
+    .replaceAll('/', '_')
+    .replace(/=+$/, '')
+}
+
+export function Example(config: { clientId: string, clientSecret: string, scopes?: string[] }): OAuth2Provider<'example'> {
+  return {
+    id: 'example',
+    kind: 'oauth2',
+
+    async getAuthorizationUrl({ state, codeVerifier, callbackUri, params }) {
+      const url = new URL('https://example.com/oauth/authorize')
+      for (const [key, value] of Object.entries(params ?? {}))
+        url.searchParams.set(key, value)
+      url.searchParams.set('response_type', 'code')
+      url.searchParams.set('client_id', config.clientId)
+      url.searchParams.set('redirect_uri', callbackUri)
+      url.searchParams.set('state', state)
+      url.searchParams.set('scope', (config.scopes ?? ['profile']).join(' '))
+      url.searchParams.set('code_challenge', await s256(codeVerifier))
+      url.searchParams.set('code_challenge_method', 'S256')
+      return url
+    },
+
+    async validateCallback({ code, codeVerifier, callbackUri }) {
+      const tokenResponse = await fetch('https://example.com/oauth/token', {
+        method: 'POST',
+        headers: { Accept: 'application/json' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code,
+          code_verifier: codeVerifier,
+          redirect_uri: callbackUri,
+          client_id: config.clientId,
+          client_secret: config.clientSecret,
+        }),
+      })
+      if (!tokenResponse.ok)
+        throw new Error(`Token request failed (${tokenResponse.status})`)
+      const data = await tokenResponse.json() as {
+        access_token: string
+        refresh_token?: string
+        expires_in?: number
+        scope?: string
+        token_type?: string
+      }
+
+      const tokens: OAuthTokens = {
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token ?? null,
+        // expiresAt is in seconds since the Unix epoch.
+        expiresAt: data.expires_in ? Math.floor(Date.now() / 1000) + data.expires_in : null,
+        scope: data.scope ?? null,
+        tokenType: data.token_type ?? null,
+      }
+
+      const profileResponse = await fetch('https://example.com/api/me', {
+        headers: { Authorization: `Bearer ${data.access_token}` },
+      })
+      if (!profileResponse.ok)
+        throw new Error(`Profile request failed (${profileResponse.status})`)
+      const profile = await profileResponse.json() as { id: number, name?: string, email?: string }
+
+      const user: AuthUser = {
+        id: String(profile.id),
+        name: profile.name ?? '',
+        email: profile.email ?? null,
+        // Only true when the provider confirms the user owns this email.
+        emailVerified: false,
+        avatar: null,
+        raw: profile,
+      }
+      return { tokens, user }
+    },
+  }
+}
+```
+
+Add it to `providers` like a built-in provider: `providers: [Example({ clientId, clientSecret })]`.
+
+Both methods receive the request, the `state` and the server-chosen `callbackUri`. `getAuthorizationUrl` also receives `params`, which holds a `prompt` from the sign-in URL. Use `callbackUri` as the `redirect_uri` in both requests. Settings such as scopes belong in the provider's own config; to use different settings, configure the provider again under another `id`.
+
+Optional fields:
+
+- `refreshAccessToken(refreshToken)`: return new tokens with at least `accessToken`. Without it, `auth.getAccessToken()` can't refresh an expired token.
+- `redirectUri`, `linkOnly` and `allowEmailAutoLink: false`, with the same meaning as the [shared options](#shared-options).
+
+Leave out any token field the provider didn't return. Throwing from `validateCallback` fails the sign-in.
+
+Two other kinds are available:
+
+- `kind: 'oidc'` (`OIDCProvider`): both contexts also include a `nonce`. Send it in the authorization URL and check it in the ID token. `validateCallback` may return `tokens: null` to sign the user in without storing the provider's tokens.
+- `kind: 'openid2'` (`OpenID2Provider`): for OpenID 2.0, as Steam uses. `validateCallback` receives the callback `url` and the exact `returnTo` URL that was sent, and returns only `{ user }`.

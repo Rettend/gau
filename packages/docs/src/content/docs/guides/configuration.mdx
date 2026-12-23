@@ -1,58 +1,62 @@
 ---
 title: Configuration
-description: A deep-dive into all the createAuth options.
+description: Every option of createAuth, with its default.
 ---
 
-import { Tabs, TabItem } from '@astrojs/starlight/components'
-import Aside from 'starlight-plugin-icons/components/Aside.astro'
+import { Tabs, TabItem } from '@/components'
 
-The core of `gau` is the `createAuth` function, which you use to configure your auth setup. This guide covers all the available options in detail.
-
-Here's a quick overview of a typical configuration:
+You configure gau with one `createAuth` call on the server. A typical setup looks like this:
 
 ```ts title="auth.ts"
+import { createAuth } from '@rttnd/gau'
 import { DrizzleAdapter } from '@rttnd/gau/adapters/drizzle'
-import { createAuth } from '@rttnd/gau/core'
 import { GitHub } from '@rttnd/gau/oauth'
 import { db } from './db'
-import { Accounts, Users } from './db/schema'
+import { Accounts, Users, Verification } from './db/schema'
 
 export const auth = createAuth({
-  adapter: DrizzleAdapter(db, Users, Accounts),
+  adapter: DrizzleAdapter(db, { users: Users, accounts: Accounts, verification: Verification }),
   providers: [
     GitHub({
-      clientId: process.env.GITHUB_CLIENT_ID,
-      clientSecret: process.env.GITHUB_CLIENT_SECRET,
+      clientId: process.env.GITHUB_CLIENT_ID!,
+      clientSecret: process.env.GITHUB_CLIENT_SECRET!,
     }),
   ],
   jwt: {
-    secret: process.env.AUTH_SECRET,
+    secret: process.env.AUTH_SECRET!,
   },
-});
+  baseURL: 'https://app.example.com',
+})
 ```
+
+`createAuth` checks the options when it runs and throws a `GauConfigError` with a description of the problem, so a bad configuration fails at startup.
 
 ## adapter
 
-> **Type**: `Adapter`,
-> **Required**: Yes
+> **Type**: `Adapter`
+> **Required**: yes
 
-The `adapter` is responsible for connecting `gau` to your database and handling db operations.
+Connects gau to your database. See [Adapters](/adapters/).
 
-See the [adapters](/adapters) guide.
+To write your own, see [Writing an adapter](/adapters/#writing-an-adapter).
+
+## generateUserId
+
+> **Type**: `() => string`
+> **Default**: `crypto.randomUUID`
+
+Makes the ID for each new user. Set it when your app uses another ID format, such as `() => 'user_' + nanoid()`. The ID must fit your user ID column: `gauSchema()` for PostgreSQL uses `uuid`.
 
 ## providers
 
-> **Type**: `OAuthProvider[]`,
-> **Required**: Yes
+> **Type**: `AuthProvider[]`
+> **Required**: yes
 
-This option takes an array of configured OAuth providers that your application will support.
-
-Each provider typically needs a `clientId` and `clientSecret`.
+The sign-in providers your app supports:
 
 ```ts
 import { GitHub, Google } from '@rttnd/gau/oauth'
 
-// ...
 providers: [
   GitHub({
     clientId: process.env.GITHUB_CLIENT_ID!,
@@ -65,133 +69,145 @@ providers: [
 ],
 ```
 
-You can pass additional provider-specific options using `params`.
+Provider IDs must be unique. Use ASCII letters, digits, `_`, `~` or `-`. After the first character, you can also use `.`. The following IDs are reserved for gau's routes: `session`, `jwks`, `link`, `callback`, `email`, `signout`, `token` or `unlink`.
 
-Check out the [OAuth Providers](/providers) section for a list of available providers and their specific configuration.
+Most OAuth providers take these options besides their credentials:
 
-## profiles
+- `id`: the provider's ID in routes, clients and stored accounts. Each built-in provider defaults to its own name, such as `github`.
+- `scopes`: the scopes to request, as an array.
+- `params`: extra query parameters for the provider's authorization URL, such as `{ allow_signup: 'false' }` for GitHub.
+- `redirectUri`: the callback URL to register with the provider. It defaults to `{basePath}/callback/{provider}` on your app's origin, for example `https://app.example.com/api/auth/callback/github`.
+- `linkOnly`: when `true`, the provider can only be linked to an existing user. Starting a sign-in with it fails with `LINK_ONLY_PROVIDER`.
 
-> Type: `{ [providerId: string]: { [profileName: string]: { scopes?: string[], redirectUri?: string, params?: Record<string,string> } & ProviderSpecificOverrides } }`  
-> Default: `{}`
+See [Providers](/providers/) for each provider's options. [Steam](/providers/steam/) uses OpenID without a client ID or secret, and [Email](/providers/email/) uses an email sender.
 
-Define server-controlled, per-provider `profiles` to group auth provider configs.
-A profile can:
+A `?prompt=` query parameter on the sign-in URL is passed to the provider, and wins over a `prompt` set on the provider.
 
-- Override `scopes` used when building the provider authorization URL
-- Override the provider `redirectUri` (useful for desktop/mobile custom schemes)
-- Include provider-specific, strongly typed overrides (e.g. `tenant`, `prompt` for Microsoft)
-- Add arbitrary authorization `params` (appended to the provider auth URL)
+### One provider with several configurations
 
-Profiles are selected by name at login/link time, either via the client helpers or a `?profile=` query parameter. If an unknown profile is requested, `gau` returns `400`.
-
-Example configuration:
-
-```ts title="auth.ts"
-import { createAuth } from '@rttnd/gau/core'
-import { GitHub } from '@rttnd/gau/oauth'
-
-export const auth = createAuth({
-  providers: [
-    GitHub({ clientId: process.env.GITHUB_CLIENT_ID!, clientSecret: process.env.GITHUB_CLIENT_SECRET! }),
-  ],
-  profiles: {
-    github: {
-      // Minimal sign-in with user identity
-      basic: { scopes: ['read:user', 'user:email'] },
-      // Elevated permissions for repo automation
-      maintainer: { scopes: ['read:user', 'user:email', 'repo', 'read:org'] },
-    },
-  },
-})
-```
-
-Select a profile when starting a flow:
-
-- Client: `auth.signIn('github', { profile: 'maintainer' })`
-- URL: `GET /api/auth/login/github?profile=maintainer`
-
-Security notes:
-
-- Profiles are defined on the server; the client can only choose by name. Unknown names are rejected.
-- Use profiles to constrain allowed scope sets, this avoids exposing arbitrary scopes to the client.
-- If you use a custom `redirectUri` for desktop/mobile flows, set it in the profile and configure `trustHosts` appropriately for your return hosts.
-- Avoid putting secrets into `params` — they become part of the URL.
-- Precedence for settings (when supported by a provider like Microsoft):
-  - profile override (typed) > query parameter (e.g. `?prompt=...`) > provider default
-
-### Extra params
-
-Some providers accept extra authorization parameters via the provider config:
+To use a provider with different settings, such as other scopes or a different Microsoft tenant, add it again with its own `id`:
 
 ```ts
-GitHub({
-  clientId: process.env.GITHUB_CLIENT_ID!,
-  clientSecret: process.env.GITHUB_CLIENT_SECRET!,
-  params: { allow_signup: 'false' },
-})
+import { Microsoft } from '@rttnd/gau/oauth'
+
+providers: [
+  Microsoft({
+    clientId: process.env.MICROSOFT_CLIENT_ID!,
+    clientSecret: process.env.MICROSOFT_CLIENT_SECRET!,
+  }),
+  Microsoft({
+    id: 'xbox',
+    clientId: process.env.MICROSOFT_CLIENT_ID!,
+    clientSecret: process.env.MICROSOFT_CLIENT_SECRET!,
+    tenant: 'consumers',
+    scopes: ['openid', 'profile', 'XboxLive.signin', 'offline_access'],
+    linkOnly: true,
+  }),
+],
 ```
 
-Profile `params` are merged on top of provider `params` for the selected profile.
+The second provider is link-only. Sign in with `signIn('microsoft')`, then call `linkAccount('xbox')`. On the server, read its token with `auth.getAccessToken(userId, 'xbox')`. It stores its own account, so a user can link a different Microsoft account under `xbox` than the one they sign in with. Its callback URL is `{basePath}/callback/xbox`, so register that URL with the provider too.
+
+## plugins
+
+> **Type**: plugin array
+> **Default**: `[]`
+
+Server plugins, in dependency order: a plugin that requires another must come after it. See [Plugins](/guides/plugins/) and [Role-based access control](/guides/role-based-access-control/).
 
 ## basePath
 
-> **Type**: `string`,
+> **Type**: `string`
 > **Default**: `'/api/auth'`
 
-Defines the relative path for all authentication API endpoints. You typically don't need to change this.
+The path where gau's routes are mounted. Mount your framework's handler at the same path.
 
-The resulting URL is `{baseURL}/{basePath}/{provider}`.
+## baseURL
 
-If your frontend and backend are on different hosts, look for the `baseURL` config in the framework specific guides.
+> **Type**: `string`
+> **Default**: none
+
+The public URL of your app, such as `https://app.example.com`. If the app is deployed under a path prefix, include it: `https://example.com/my-app`. gau adds `basePath` after it. The URL must use `http` or `https` and can't contain credentials, a query string or a fragment.
+
+gau uses `baseURL` to:
+
+- build callback URLs and email links,
+- decide which origin is the app's own origin for the Origin check, redirects and CORS (see [`trustedOrigins`](#trustedorigins)),
+- recognize its routes behind a proxy that strips the path prefix.
+
+Once `baseURL` is set, people can sign in only at its origin, so redirect the app's other addresses, such as `www.`, to it. When it isn't set, gau uses the origin of each incoming request. Set it in production, especially behind a proxy. Email sign-in requires it outside [development](#development).
+
+## development
+
+> **Type**: `boolean`
+> **Default**: `true` in a development build, `false` in a production build
+
+In a development build, such as a Vite dev server, it is `true`. In a production build it is `false`.
+
+Without a bundler, for example a plain Bun or Node server, it is `true` only when `NODE_ENV` is exactly `development`. An unset `NODE_ENV` means production. Any other value, such as `test` or `staging`, also means production, in a development build too. To get development behaviour on a Bun or Elysia server, run it with `NODE_ENV=development` or set `development: true`.
+
+When `development` is `true`:
+
+- `http://localhost`, `http://127.0.0.1` and `http://[::1]` on any port are trusted origins.
+- `trustedOrigins` can contain plain `http` origins.
+- Cookies are not `Secure` by default and don't use the `__Host-` name prefix, so they work on `http://localhost`.
+- Email sign-in works without `baseURL` and builds its links from the request URL.
+- A request rejected by the Origin check gets an error message that explains how to fix it.
+
+Set `development: false` explicitly if your production server might run from a development build.
 
 ## session
 
-> **Type**: `object`,
-> **Default**: `{}`
-
-This object allows you to configure session management.
-
 ### session.strategy
 
-> **Type**: `'auto' | 'cookie' | 'token'`,
+> **Type**: `'auto' | 'cookie' | 'token'`
 > **Default**: `'auto'`
 
-Determines how sessions are handled. See the [Session Management](/guides/session-management#session-strategy) guide for a detailed explanation of the different strategies.
+Whether a sign-in ends with a session cookie or a token that the client stores. See [Session strategy](/guides/session-management/#session-strategy).
 
-## hooks
+### session.ttl
 
-These hooks let you customize the OAuth callback lifecycle, see [Hooks](/guides/hooks/).
+> **Type**: `number`
+> **Default**: `604800` (7 days)
 
+How long a session lasts, in seconds. It must be a whole number of 0 or more. `0` means sessions don't expire; their cookie then lasts 400 days, the longest browsers keep a cookie.
 
-## onError
+Framework middleware and `GET {basePath}/session` refresh a session after half its lifetime, so an active user stays signed in. See [`session.refresh`](#sessionrefresh).
 
-> **Type**: `(context: { error: GauError, request: Request }) => Response | Promise<Response | undefined> | undefined`
-> **Required**: No
+### session.refresh
 
-A hook to intercept and handle errors. See [Error Handling](/guides/error-handling#onerror-hook).
+> **Type**: `false | { threshold?: number, ttl?: number }`
+> **Default**: `{ threshold: 0.5 }`
 
-## errorRedirect
+When framework middleware and `GET {basePath}/session` issue a new session token, so an active user stays signed in:
 
-> **Type**: `string`
-> **Required**: No
+- `threshold`: the fraction of the session's lifetime after which it is refreshed, from `0` up to but not including `1`. `0` refreshes on every request.
+- `ttl`: the new token's lifetime in seconds. Defaults to the original token's lifetime. Sessions that don't expire are only refreshed when you set it.
 
-The URL to redirect to for user-facing errors. See [Error Handling](/guides/error-handling#errorredirect-option).
+`false` turns refresh off everywhere, so sessions end after [`session.ttl`](#sessionttl) however active the user is. See [Session refresh](/guides/middleware/#session-refresh).
+
+```ts
+export const auth = createAuth({
+  // ...
+  session: { refresh: { threshold: 0.8 } },
+})
+```
 
 ## jwt
 
-> **Type**: `object`,
-> **Default**: `{}`
-
-This object allows you to configure JSON Web Token settings for session management.
+Sessions are signed JWTs. These options control how gau signs them.
 
 ### jwt.secret
 
-> **Type**: `string`,
-> **Required**: Yes
+> **Type**: `string | string[]`
+> **Required**: when any provider is configured
 
-The secret used for signing and verifying JWTs.
+The signing key.
 
-For `HS256`, this can be a simple string. For the default and recommended `ES256`, this must be a **base64url-encoded PKCS#8 private key**. You can generate a valid secret using the CLI:
+- With `HS256`, use a random secret of at least 32 bytes. Shorter secrets are rejected.
+- With `ES256`, use a base64url-encoded PKCS#8 P-256 private key.
+
+Generate either one with the CLI. Add `--es256` for an ES256 key:
 
 <Tabs syncKey="pkg">
   <TabItem label="npm">
@@ -201,12 +217,12 @@ For `HS256`, this can be a simple string. For the default and recommended `ES256
   </TabItem>
   <TabItem label="pnpm">
     ```sh
-    pnpm dlx gau secret
+    pnpm exec gau secret
     ```
   </TabItem>
   <TabItem label="yarn">
     ```sh
-    yarn dlx gau secret
+    yarn gau secret
     ```
   </TabItem>
   <TabItem label="bun">
@@ -216,190 +232,133 @@ For `HS256`, this can be a simple string. For the default and recommended `ES256
   </TabItem>
   <TabItem label="ni">
     ```sh
-    nlx gau secret
+    nlx --local gau secret
     ```
   </TabItem>
 </Tabs>
 
+To rotate keys, pass `[current, ...previous]`. gau signs with the first key and accepts sessions signed with any of them. Previous keys only keep existing sessions valid: email sign-in links and OAuth sign-ins started before the rotation stop working, and email rate limits start over.
+
 ### jwt.algorithm
-> **Type**: `'ES256' | 'HS256'`,
-> **Default**: `'ES256'`
 
-The signing algorithm to use.
+> **Type**: `'HS256' | 'ES256'`
+> **Default**: `'HS256'`
 
-`ES256` is the default and recommended. It uses a private/public key pair, which is more secure: only your server can sign tokens, but anyone with the public key can verify them. `HS256` uses a single shared secret and is slightly faster, but both the signer and verifier need the same key.
+`HS256` signs with a shared secret. `ES256` signs with a private key, and gau then publishes the public key at `GET {basePath}/jwks` so other services can verify sessions without the secret.
 
-### jwt.privateKey
+### jwt.iss and jwt.aud
 
-> **Type**: `CryptoKey`,
-> **Required**: No
+> **Type**: `string`
+> **Default**: none
 
-The private key to use for signing JWTs, only with `ES256`.
-
-By default, this is derived from `jwt.secret`.
-
-### jwt.ttl
-
-> **Type**: `number`,
-> **Default**: `3600 * 24 * 7` (7 days)
-
-The time-to-live for session JWTs, in seconds. This determines how long a user stays logged in before needing to re-authenticate.
-
-<Aside icon="i-ph:lightbulb-bold" type="tip" title="Session Duration">
-  The default is 7 days, which works well for most apps. For apps where you want users to stay logged in longer, you can safely increase this to 30 days or more.
-</Aside>
-
-### jwt.iss, jwt.aud, and jwt.sub
-
-> **Type**: `string | string[]`
-
-Standard JWT claims for "issuer" (`iss`) and "audience" (`aud`). These are useful in multi-tenant applications or when your API needs to serve different clients. `gau` allows you to set default values for them here, and will automatically validate these claims when verifying a token.
+The issuer (`iss`) and audience (`aud`) claims. When set, gau adds them to every token it signs and rejects tokens whose claims don't match.
 
 ## cookies
 
-> **Type**: `cookie.SerializeOptions`,
-> **Default**: `{ path: '/', sameSite: 'lax', secure: true, httpOnly: true }`
+> **Type**: `Partial<SerializeOptions>` from the `cookie` package
+> **Default**: `{ path: '/', sameSite: 'lax', httpOnly: true, secure: !development }`
 
-Allows you to customize the options for the session cookie.
-
-You can override the defaults. For example:
+Options for the session cookie. Your values are merged with the defaults:
 
 ```ts
 cookies: {
-  sameSite: 'strict',
+  domain: 'example.com', // Also send the cookie to subdomains.
 },
 ```
 
-## trustHosts
+gau's other cookies use the same options but are always `HttpOnly`. The ones that track an OAuth or email sign-in in progress also use `SameSite=Lax` unless you set `'none'`, because they must arrive when the user comes back from the provider or opens the email.
 
-> **Type**: `'all' | string[]`,
+With `sameSite: 'strict'`, the browser leaves out the session cookie on the first page after a provider sign-in, so that page renders as signed out until the next navigation.
+
+`sameSite: 'none'` always makes the cookie `Secure`, even in development. It also requires CORS to be enabled and at least one entry in `trustedOrigins`.
+
+[Security](/guides/security/#secure-cookie-defaults) explains the cookie names. Use `cookieName(auth, 'session')` instead of hardcoding the session cookie name.
+
+## trustedOrigins
+
+> **Type**: `string[]`
 > **Default**: `[]`
 
-This controls which domains are allowed to make requests to your auth endpoints and where users can be redirected after login.
+Origins other than your app's own that gau trusts, written as full origins with the scheme:
 
-1.  **CSRF Protection**: Only origins in this list can make `POST` requests (like signing out).
-2.  **Redirect Validation**: The `redirectTo` parameter is only honored if it points to a trusted host.
+```ts
+trustedOrigins: [
+  'https://app.example.com',
+  'https://app.example.com:8443',
+  'tauri://localhost',
+  'http://tauri.localhost',
+],
+```
 
-The `Origin` header of incoming requests and the host of redirect URLs are checked against this list.
+A trusted origin:
 
-- **`[]` (Default)**: Only requests and redirects from/to the same origin as the app are allowed.
+- passes the Origin check on `POST` requests,
+- is accepted as a `redirectTo` target after sign-in,
+- receives CORS headers, unless `cors` is `false`.
 
-  <Aside type="note">
-    In development, `localhost` and `127.0.0.1` are automatically trusted.
-  </Aside>
+gau always trusts the app's own origin: the origin of `baseURL`, or of the request when `baseURL` isn't set. In [development](#development) it also trusts `http://localhost`, `http://127.0.0.1` and `http://[::1]` on any port.
 
-- **`['app.example.com', 'tauri.localhost']`**: For multi-domain setups or Tauri apps, you must add the allowed hostnames.
+Entries must use `https`, `http` or `tauri`, without a path. Outside development, `http` is only allowed for `http://tauri.localhost`. An invalid entry throws a `GauConfigError` at startup. See [Security](/guides/security/#origin-check) for how the checks work.
 
-- **`'all'`**: This is a convenient shortcut for development that disables these checks, but it is **not recommended for production**.
+## redirectSchemes
 
-See the [Security](/guides/security) guide for more details.
-
-## cors
-
-> **Type**: `boolean | CORSOptions`,
-> **Default**: `true`
-
-Configures Cross-Origin Resource Sharing (CORS) for all auth endpoints.
-
-- `true` (default): Enables CORS, defaults:
-  - `allowedOrigins: 'all'` (all origins allowed)
-  - `allowCredentials: true` (credentials reflected, origin echoed — never `*`)
-  - `allowedHeaders: ['Content-Type', 'Authorization', 'Cookie']`
-  - `allowedMethods: ['GET', 'POST', 'OPTIONS']`
-- `false`: Disables CORS completely (no CORS headers are added).
-- `CORSOptions`: Manually configure CORS headers.
-
-Options:
-
-- `allowedOrigins: 'all'`: Allow any origin. When `allowCredentials: false`, the response uses `Access-Control-Allow-Origin: *`. When credentials are enabled, the requesting origin is echoed.
-- `allowedOrigins: 'trust'`: Reuses your `trustHosts` list. If `trustHosts: 'all'`, every origin is allowed (origin echoed).
-- `allowedOrigins: string[]`: Provide an explicit allow-list. Items can be full origins (`https://app.example.com`), bare hostnames (`app.example.com`), host:port, or `*` (which allows any origin but still echoes the caller instead of using `*`).
-- `allowCredentials`: Toggles the `Access-Control-Allow-Credentials` header. If `false` and `allowedOrigins === 'all'`, wildcard `*` is used; otherwise origin is echoed without the credentials header.
-- `allowedHeaders`: Array of request headers you want to allow (sent as a comma‑separated list).
-- `allowedMethods`: HTTP methods allowed for preflight / actual requests.
-- `exposeHeaders`: Extra response headers accessible to the browser (sets `Access-Control-Expose-Headers`).
-- `maxAge`: Seconds browsers may cache the preflight response.
-
-## autoLink
-
-> **Type**: `'verifiedEmail' | 'always' | false`,
-> **Default**: `'verifiedEmail'`
-
-Controls how `gau` does automatic account linking.
-
-Read the [Account Linking](/guides/account-linking) guide for a full explanation.
-
-- **`'verifiedEmail'` (Default)**: On sign-in with a new provider, `gau` checks if the email is verified. If a user with that email already exists, the new account is linked to them. Otherwise, a new user is created.
-- **`'always'`**: Same as above, but links even if the provider doesn't mark the email as verified.
-- **`false`**: Never auto-link. Every new provider sign-in creates a new user.
-
-## allowDifferentEmails
-
-> **Type**: `boolean`,
-> **Default**: `true`
-
-Controls whether a user can manually link a provider whose primary email differs from the user's current primary email.
-
-- `true` (default): Allow linking even if the emails differ.
-- `false`: Reject manual linking with a 400 error when the emails differ.
-
-This is only enforced during manual linking; it does not affect the auto-link checks above.
-
-## updateUserInfoOnLink
-
-> **Type**: `boolean`,
-> **Default**: `false`
-
-When enabled, during manual linking gau will update the user's profile fields from the new provider (e.g. `name`, `image`).
-If the provider's email matches the user's current email and is verified, gau will also set `emailVerified: true`.
-
-## roles
-
-> **Type**: `object`,
-> **Default**: `{}`
-
-This object allows you to configure role-based access control.
-
-When configured, gau derives `session.user.isAdmin` for every validated session using the rules below.
-
-### roles.defaultRole
-
-> **Type**: `string`,
-> **Default**: `'user'`
-
-The default role assigned to newly created users.
-
-### roles.resolveOnCreate
-
-> **Type**: `(context: { providerId: string, profile: any, request: Request }) => string | undefined`,
-> **Required**: No
-
-A function to dynamically resolve the role for a new user at creation time. Return `undefined` to fall back to `defaultRole`.
-
-### roles.adminRoles
-
-> **Type**: `string[]`,
-> **Default**: `['admin']`
-
-An array of role names that are considered admin roles for helper predicates and for the derived `session.user.isAdmin` flag.
-
-### roles.adminUserIds
-
-> **Type**: `string[]`,
+> **Type**: `string[]`
 > **Default**: `[]`
 
-An array of user IDs that are always treated as admin for helper predicates and `session.user.isAdmin`.
+Custom URL schemes allowed as `redirectTo` targets, such as `['myapp:']` for a deep link to `myapp://oauth/callback`. Write each scheme with its trailing colon. See [Tauri](/runtimes/tauri/).
 
-For a full guide, see [Role-Based Access Control](/guides/role-based-access-control).
-
-## linkOnly
+## allowLoopbackRedirects
 
 > **Type**: `boolean`
 > **Default**: `false`
 
-When enabled the provider or the profile can only be used for linking to an existing user account, not for signing in or signing up.
+Accept `http://127.0.0.1:<port>` and `http://[::1]:<port>` on any port as `redirectTo` targets. Turn it on for a desktop or command-line app that waits for the sign-in on a local port, such as one that uses `sign_in_loopback` from the [Rust client](/runtimes/rust/). See [Security](/guides/security/#redirects).
 
-- Provider level: pass `linkOnly: true` to the provider config.
-- Profile level: set `linkOnly: true` on a specific profile.
+In [development](#development), these URLs are always accepted.
 
-When a user completes an OAuth callback without an existing session for a link-only provider/profile, gau returns a 400 with a friendly message.
+## cors
+
+> **Type**: `boolean`
+> **Default**: `true`
+
+By default, gau's routes send CORS headers to [trusted origins](#trustedorigins), so a front end on another origin can call them with cookies or a bearer token. gau echoes the request's origin and never sends `*`. On a preflight request, it allows the headers the browser asks for.
+
+Set `cors: false` to send no CORS headers, for example when a proxy or another CORS plugin adds them.
+
+## linking
+
+> **Type**: `{ byVerifiedEmail?: boolean, allowDifferentEmails?: boolean, updateUserInfoOnLink?: boolean, preventUnlink?: readonly string[] }`
+> **Default**: `{ byVerifiedEmail: true, allowDifferentEmails: true, updateUserInfoOnLink: false, preventUnlink: [] }`
+
+- `byVerifiedEmail`: when someone signs in with a new provider account whose verified email matches an existing user with a verified email, link the account to that user.
+- `allowDifferentEmails`: allow a signed-in user to link an account whose email differs from theirs.
+- `updateUserInfoOnLink`: when a user links an account, replace their name and image with the provider's. When `false`, gau only fills in a missing name or image.
+
+See [Account linking](/guides/account-linking/).
+
+### linking.preventUnlink
+
+> **Type**: array of configured provider IDs
+> **Default**: `[]`
+
+Users can't unlink accounts of these providers once linked:
+
+```ts
+linking: { preventUnlink: ['discord'] },
+```
+
+This doesn't make users link the provider when they sign up.
+
+## hooks
+
+> **Type**: `AuthHooks`
+> **Default**: `{}`
+
+Functions gau calls during sign-in, linking, sign-out and errors. See [Hooks](/guides/hooks/). The `onError` hook is covered in [Error handling](/guides/error-handling/#onerror-hook).
+
+## errorRedirect
+
+> **Type**: `string`
+> **Default**: none
+
+A page to send users to when a sign-in in the browser fails, such as `'/auth/error'`. Without it, gau shows its own error page. See [Error handling](/guides/error-handling/#errorredirect-option).

@@ -4,5 +4,5 @@
   "description": "Allows native ChatGPT connections on desktop",
   "platforms": ["windows", "macOS", "linux"],
   "windows": ["main"],
-  "permissions": ["gau:default"]
+  "permissions": ["gau-chatgpt:default"]
 }

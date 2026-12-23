@@ -3,53 +3,56 @@ title: Google
 description: How to set up Google as an OAuth provider with gau.
 ---
 
-### Resources
+## Create an OAuth client
 
-- [Google OAuth 2.0 Docs](https://developers.google.com/identity/protocols/oauth2/web-server)
-- [Google Cloud Console](https://console.cloud.google.com/apis/credentials)
+In the [Google Cloud Console](https://console.cloud.google.com/apis/credentials), create an OAuth client ID of type "Web application". Google's guide: [Using OAuth 2.0 for web server applications](https://developers.google.com/identity/protocols/oauth2/web-server).
 
-### Environment variables
+## Callback URL
+
+Add the callback URL under "Authorized redirect URIs". Google accepts several, so you can add your development and production URLs to the same client.
+
+```txt
+https://example.com/api/auth/callback/google
+```
+
+Replace `https://example.com` with your app's public origin (your `baseURL`, or the request's origin when `baseURL` isn't set). `/api/auth` is the default `basePath`; if you changed it, use your own path.
+
+## Configure
 
 ```txt title=".env"
 GOOGLE_CLIENT_ID=
 GOOGLE_CLIENT_SECRET=
 ```
 
-### Callback URL
-
-In your Google Cloud project, under "Authorized redirect URIs", you need to add the callback URL.
-
-```
-/api/auth/callback/google
-```
-
-Google allows adding multiple redirect URIs, so add both your development and production URLs.
-
-### Config
-
-The `openid`, `email`, and `profile` scopes are requested by default.
-
 ```ts title="auth.ts"
 import process from 'node:process'
-import { createAuth } from '@rttnd/gau/core'
+import { createAuth } from '@rttnd/gau'
+import { MemoryAdapter } from '@rttnd/gau/adapters/memory'
 import { Google } from '@rttnd/gau/oauth'
 
 export const auth = createAuth({
+  adapter: MemoryAdapter(), // Use a persistent adapter in production.
+  jwt: { secret: process.env.AUTH_SECRET! },
   providers: [
     Google({
-      clientId: process.env.GOOGLE_CLIENT_ID,
-      clientSecret: process.env.GOOGLE_CLIENT_SECRET,
+      clientId: process.env.GOOGLE_CLIENT_ID!,
+      clientSecret: process.env.GOOGLE_CLIENT_SECRET!,
     }),
   ],
 })
 ```
 
-### Provider params
+## Options
 
-#### params
+- `clientId` and `clientSecret` (required): the credentials from the app you created.
+- `id`: the provider ID, used in routes, clients and stored accounts. The default is `'google'`. To use Google with two sets of options, add it twice with different IDs; see [One provider with several configurations](/guides/configuration/#one-provider-with-several-configurations).
+- `scopes`: the scopes to request. The default is `['openid', 'email', 'profile']`. Setting `scopes` replaces the default list, so include every scope you need.
+- `redirectUri`: the full callback URL to send to Google. By default gau builds it from `baseURL` (or the request's origin) and `basePath`, as shown above. Set it only when the provider must use a different URL.
+- `params`: extra query parameters added to the authorization URL.
+- `linkOnly`: set to `true` to allow Google only for [linking](/guides/account-linking/) to a signed-in user, not for sign-in.
 
-> Type: `Record<string, string>`
->
-> Default: —
+## Email and tokens
 
-Extra query params appended to the authorization URL.
+For automatic linking, gau requires `email_verified: true` and either a Gmail address or a Google Workspace hosted domain (`hd`).
+
+Google returns a refresh token only when you ask for offline access, for example with `params: { access_type: 'offline', prompt: 'consent' }`. With a refresh token, `auth.getAccessToken(userId, 'google')` refreshes an expired access token. See [refresh tokens](/guides/refresh-tokens/).

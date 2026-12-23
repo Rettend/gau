@@ -1,7 +1,6 @@
 import { fileURLToPath } from 'node:url'
-import { createHandler } from '@rttnd/gau/core'
 import { Elysia, file } from 'elysia'
-import { auth } from './auth'
+import { gau } from './auth'
 import { createPages } from '../../example-shared/pages'
 
 async function buildClientBundle() {
@@ -25,12 +24,11 @@ async function buildClientBundle() {
 
 await buildClientBundle()
 
-const handler = createHandler(auth)
-const pages = createPages(auth, 'elysia')
+const pages = createPages(gau, 'elysia')
 const styles = fileURLToPath(new URL('../../example-shared/styles.css', import.meta.url))
 
 const app = new Elysia()
-  .mount(handler)
+  .all('/api/auth/*', ({ request }) => gau.handle(request), { parse: 'none' })
   .get('/', ({ request }) => pages(request))
   .get('/account', ({ request }) => pages(request))
   .get('/protected', ({ request }) => pages(request))

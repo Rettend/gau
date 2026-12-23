@@ -1,191 +1,234 @@
 ---
-title: Framework Integrations
-description: How to integrate gau with your favorite framework.
+title: Framework integrations
+description: What every gau integration does, and the client API shared by Svelte, Solid, Marko and the vanilla client.
 ---
 
-import IconLink from 'starlight-plugin-icons/components/IconLink.astro'
-import Aside from 'starlight-plugin-icons/components/Aside.astro'
+import { IconLink, IconLinkGroup, Tabs, TabItem, Aside } from '@/components'
 
-`gau` is designed to be framework-agnostic. It can run anywhere, but official support makes it easier.
+Each integration takes the `auth` instance you created with [`createAuth`](/guides/getting-started/) and connects it to a framework. Pick yours:
 
-It provides client-side components and hooks for frameworks. This section covers the common features and options available across all client integrations.
+<IconLinkGroup>
+  <IconLink href="/integrations/sveltekit/" icon="material-icon-theme:svelte" title="SvelteKit" />
+  <IconLink href="/integrations/solid/" icon="devicon:solidjs" title="Solid" />
+  <IconLink href="/integrations/marko/" icon="material-icon-theme:markojs" title="Marko" />
+  <IconLink href="/integrations/astro/" icon="vscode-icons:file-type-astro" title="Astro" />
+</IconLinkGroup>
 
-`gau` has support for full-stack frameworks:
+For a server without a front-end framework, mount the handler yourself and use the vanilla client in the browser:
 
-<div class="row">
-  <IconLink href="/integrations/sveltekit/" icon="i-material-icon-theme:svelte" title="SvelteKit" flat />
-  <IconLink href="/integrations/solidstart/" icon="i-devicon:solidjs" title="SolidStart" flat />
-  <IconLink href="/integrations/marko/" icon="i-material-icon-theme:markojs" title="Marko" flat />
-  <IconLink href="/integrations/astro/" icon="i-vscode-icons:file-type-astro light:i-vscode-icons:file-type-light-astro" title="Astro" flat />
-</div>
+<IconLinkGroup>
+  <IconLink href="/integrations/bun-serve/" icon="logos:bun" title="Bun.serve" />
+  <IconLink href="/integrations/elysia/" icon="local:elysia" title="Elysia" />
+  <IconLink href="/integrations/vanilla/" icon="material-icon-theme:typescript" title="Vanilla client" />
+</IconLinkGroup>
 
-And backend-only frameworks:
+## Server
 
-<div class="row">
-  <IconLink href="/integrations/bun-serve/" icon="i-logos:bun" title="Bun.serve" flat />
-  <IconLink href="/integrations/elysia/" icon="i-icons:elysia" title="Elysia" flat />
-</div>
+### Auth routes and middleware
 
-For backend-only setups, you can use the vanilla client on the frontend:
+Every framework page follows the same steps:
 
-<div class="row">
-  <IconLink href="/integrations/vanilla/" icon="i-material-icon-theme:typescript" title="Vanilla" flat />
-</div>
+1. **Create the auth file.** Keep `createAuth` in a server-only module and wrap it with the framework's factory: `SvelteKitAuth`, `SolidAuth`, `AstroAuth` or `MarkoRunAuth`. For other servers, use `createWebAuth` from `@rttnd/gau`.
+2. **Mount the auth routes.** Export the returned `GET`, `POST` and `OPTIONS` handlers from a catch-all route at your `basePath`, which is `/api/auth` by default.
+3. **Add the middleware.** It attaches `getSession()` and `getServerSession()` to the request and refreshes the session as set by [`session.refresh`](/guides/configuration/#sessionrefresh).
+4. **Read the session on the server**, and check it before rendering a private page or returning private data.
+5. **Sign in and out** with links and forms, or with a client.
 
-## AuthProvider
+Each factory takes the `auth` instance from `createAuth`. It returns the route handlers, the framework's middleware and everything [`createWebAuth`](/reference/core-api/#createwebauth) returns. Options such as [`errorRedirect`](/guides/configuration/#errorredirect) and [`session.refresh`](/guides/configuration/#sessionrefresh) go in `createAuth`, so they apply to the auth routes and the middleware alike.
 
-In Solid and Svelte, wrap the components that need client-side auth state in an `AuthProvider`. Marko uses an explicit client tag. Server-rendered pages can read sessions without a client provider.
+When the middleware refreshes a session, it sets a new session cookie, or the `X-Refreshed-Token` header for a request that sent a bearer token, and marks the response `Cache-Control: private, no-store`. It skips requests to the auth routes and responses that already set or clear the session. See [Middleware](/guides/middleware/).
 
-### Props
+### Reading the session
 
-You can configure the `AuthProvider` with the following props:
+The middleware gives each request two functions:
 
-#### `baseUrl`
+- `getSession()` returns the client-safe session: `user`, `session` claims, `accounts` (provider, account ID and `canUnlink`), `providers` and `linkProviders`. You can send it to the browser.
+- `getServerSession()` returns the full session, including verified claims, custom user columns and each linked account's access and refresh tokens. Use it only on the server, and never serialize it into a page or response.
 
-> **Type**: `string`
-> **Default**: `'/api/auth'`
+Both are computed once per request. When nobody is signed in, `getSession()` returns `null` for `user`, `session` and `accounts` and still lists the providers, and `getServerSession()` returns `null`.
 
-The base URL for the authentication API endpoints. This should match the `basePath` configured in your `createAuth` setup on the server.
+### Signing in and out without JavaScript
 
-<Aside type="note">
-  If your frontend and backend are on different hosts, you'll need to set this to the full URL of your backend's auth
-  API.
-</Aside>
+The auth routes work with plain links and forms:
 
-#### `scheme`
+```html
+<!-- Sign in with GitHub, then go to /account -->
+<a href="/api/auth/github?redirectTo=/account">Sign in with GitHub</a>
 
-> **Type**: `string`
-> **Default**: `'gau'`
+<!-- Link another provider to the signed-in user -->
+<a href="/api/auth/link/google?redirectTo=/account">Link Google</a>
 
-The URL scheme used for deep linking in desktop applications (e.g., Tauri). This is used to redirect the user back to your app after they have authenticated with an OAuth provider.
-
-#### `redirectTo`
-
-> **Type**: `string`
-> **Default**: The current host URL
-
-A default URL to redirect to after a successful sign-in. This can be overridden by passing a `redirectTo` option to the `signIn` function.
-
-#### `session`
-
-Supply the safe session from your server to show the signed-in state immediately. Later changes to this prop update the client session too. Solid uses a session accessor; Solid 2 accepts an accessor or a value, and Svelte accepts a value.
-
-#### `client`
-
-Pass a [vanilla client](/integrations/vanilla) to share session updates between separate component roots, such as Astro islands. `baseUrl` and `scheme` are taken from that client. Create shared clients in browser code, not at server module scope.
-
-## useAuth
-
-The `useAuth` hook is the primary way to access authentication state and methods in your components.
-
-### Return Values
-
-The `useAuth` hook returns an object with the following properties:
-
-#### `session`
-
-> **Type**: `GauSession`
-
-An object containing the current authentication state. Its `user` and `session` properties will be `null` if the user is not authenticated.
-
-- `user`: The user object from the database, or `null`.
-- `session`: The session object containing the raw JWT payload, or `null`.
-- `accounts`: An array of OAuth accounts linked to the user, or `null`.
-- `providers`: An array of available provider IDs.
-
-#### `isLoading`
-
-> **Type**: `boolean`
-
-True when the session is loading for client side apps.
-
-#### `signIn`
-
-> **Type**: `(provider: string, options?: { redirectTo?: string }) => Promise<void>`
-
-A function to initiate the sign-in process with a specific OAuth provider.
-
-- `provider`: The ID of the provider to use (e.g., `'github'`, `'google'`).
-- `options.redirectTo`: A URL to redirect to after a successful sign-in, overriding the default `redirectTo` prop on the `AuthProvider`.
-
-<Aside type="note">
-  You can get full TypeScript support for your provider IDs by creating a typed `useAuth` hook. See the framework integration guides for examples.
-
-You can also extract the union type of your configured providers using the `ProviderIds` utility:
-
-```ts
-import type { ProviderIds } from '@rttnd/gau'
-import type { Auth } from './server/auth'
-
-export type Provider = ProviderIds<Auth> // 'github' | 'google'
+<!-- Sign out, then go to / -->
+<form method="post" action="/api/auth/signout?redirectTo=/">
+  <button>Sign out</button>
+</form>
 ```
 
-</Aside>
+The sign-out `redirectTo` must be on your app's own origin. Sign-out is a `POST` request, so it passes the [Origin check](/guides/configuration/#trustedorigins) only from a trusted origin.
 
-#### `signOut`
+## Client
 
-> **Type**: `() => Promise<void>`
+Each client gives you one object with the same API:
 
-A function to sign the user out, clearing their session.
+<Tabs syncKey="framework">
+  <TabItem label="SvelteKit">
+    Wrap your app in [`AuthProvider`](/integrations/sveltekit/#sign-in-and-out), then call `useAuth()` in any component:
 
-#### `linkAccount`
+    ```ts
+    import { useAuth } from '@rttnd/gau/client/svelte'
 
-> **Type**: `(provider: string, options?: { redirectTo?: string }) => Promise<void>`
+    const auth = useAuth()
+    // auth.session.user
+    ```
+  </TabItem>
+  <TabItem label="Solid">
+    Wrap your app in [`AuthProvider`](/integrations/solid/#sign-in-and-out), then call `useAuth()` in any component. `session`, `isLoading` and `sessionError` are accessors:
 
-A function to initiate the OAuth flow to manually link an additional provider to the currently authenticated user's account.
+    ```ts
+    import { useAuth } from '@rttnd/gau/client/solid'
 
-- `provider`: The ID of the provider to link (e.g., `'github'`, `'google'`).
-- `options.redirectTo`: A URL to redirect to after a successful link, overriding the default `redirectTo` prop on the `AuthProvider`.
+    const auth = useAuth()
+    // auth.session().user
+    ```
+  </TabItem>
+  <TabItem label="Marko">
+    Add the [`Auth` tag](/integrations/marko/#sign-in-and-out) to the page and pass `auth` to the child tags that need it:
 
-#### `unlinkAccount`
+    ```marko
+    import GauAuth from "@rttnd/gau/client/marko/Auth.marko";
 
-> **Type**: `(provider: string) => Promise<void>`
+    <GauAuth/auth session=$global.data.session/>
+    <p>${auth.session.user?.name}</p>
+    ```
+  </TabItem>
+  <TabItem label="Astro">
+    Use the vanilla client in a browser script, or the Svelte or Solid `AuthProvider` in an [island](/integrations/astro/#sign-in-and-out).
+  </TabItem>
+  <TabItem label="Vanilla">
+    Create the [client](/integrations/vanilla/#create-the-client) in browser code:
 
-A function to unlink an OAuth provider from the user's account.
+    ```ts
+    import { createAuthClient } from '@rttnd/gau/client/vanilla'
 
-- `provider`: The ID of the provider to unlink.
+    const auth = createAuthClient({ baseUrl: '/api/auth' })
+    // auth.session.user
+    ```
+  </TabItem>
+  <TabItem label="Bun.serve">
+    Use the [vanilla client](/integrations/vanilla/) in the browser.
+  </TabItem>
+  <TabItem label="Elysia">
+    Use the [vanilla client](/integrations/vanilla/) in the browser.
+  </TabItem>
+</Tabs>
 
-<Aside type="caution">
-  A user cannot unlink their last remaining account, as this would leave them with no way to sign in. `gau` will prevent
-  this action and return an error.
-</Aside>
+A client is optional for server-rendered pages. Add one when components need reactive session state, or when your app uses bearer tokens instead of cookies.
 
-#### `refresh`
+### Provider options
 
-> **Type**: `() => Promise<void>`
+These are props on `AuthProvider` and inputs on the Marko tag:
 
-A function to manually refresh the session from the server. This fetches the latest session data and updates the local state.
+- `baseUrl`: the URL of the auth routes. Defaults to `'/api/auth'`. When the auth server is on another origin, use its full URL, such as `https://api.example.com/api/auth`.
+- `session`: the initial client-safe session from the server. Cookie clients start with it and apply later updates. Token clients ignore it and load the session from the stored token on mount.
+- `strategy`: `'cookie'` or `'token'`. Defaults to `'cookie'` in the browser and `'token'` in Tauri.
+- `tokenStore`: synchronous storage for bearer tokens, with `getItem`, `setItem` and `removeItem`. Defaults to `localStorage`. In Marko, pass a function that returns the store.
+- `fetchOrigins`: exact origins, besides the origin of `baseUrl`, that `fetch` may send the session token to, such as `['https://api.example.com']`.
+- `scheme`: your Tauri app's deep-link scheme, such as `'myapp'`. There is no default. See [Tauri](/runtimes/tauri/).
+- `redirectTo` (Svelte and Solid): where to return after sign-in or linking when a call doesn't pass its own. Defaults to the current origin for sign-in and the current page for linking.
+- `client` (Svelte and Solid): a vanilla client to use instead of creating one. Components that share a client also share session updates, for example separate Astro islands. Set the connection options and plugins on that client.
+- `plugins`: client plugins, such as `lastUsedProviderClient()`. In Marko, pass a function that returns them. See [Plugins](/guides/plugins/).
 
-This might be useful when:
+### `useAuth()`
 
-- You've updated user data on the server and want to reflect changes immediately
-- You want to check if the session is still valid
-- You've linked or unlinked accounts and want to update the accounts list
+`useAuth()` returns the following. In Solid, `session`, `isLoading` and `sessionError` are accessors: call `auth.session()`.
 
-#### `fetch`
+- `session`: the client-safe session, with the same shape as `getSession()` on the server.
+- `isLoading`: `true` until the first session is known. In cookie mode, it is `false` from the start when the provider received a `session`.
+- `sessionError`: the last error from loading the session, or `null`.
+- `signIn(provider, options?)`: starts sign-in.
+- `linkAccount(provider, options?)`: starts linking another provider to the signed-in user.
+- `unlinkAccount(provider)`: removes a provider from the signed-in user and reloads the session.
+- `signOut(options?)`: signs out locally or [on every device](#signing-out-and-unlinking).
+- `refresh()`: reloads the session from the server. Use it after changing user data on the server.
+- `fetch(input, init?)`: `fetch` for your own API that sends the session token.
 
-> **Type**: `(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>`
+Client plugins add their own state and functions to this object.
 
-A fetch wrapper for making authenticated API calls to your backend.
+To type provider IDs, pass your `Auth` type: `useAuth<Auth>()`. Each framework page shows a typed `useAuth` helper. You can also get the union of provider IDs:
 
 ```ts
-const { fetch } = useAuth()
+import type { ProviderIds, SignInProviderIds } from '@rttnd/gau'
+import type { Auth } from './server/auth'
 
-const res = await fetch('/api/my-endpoint', {
+export type Provider = ProviderIds<Auth>
+export type LoginProvider = SignInProviderIds<Auth>
+```
+
+With a typed client, `signIn` excludes providers declared with `linkOnly: true`. Use the session's `providers` for sign-in buttons and `linkProviders` for accounts the current user can add.
+
+### Signing in
+
+```ts
+await auth.signIn('github', { redirectTo: '/account' })
+```
+
+For OAuth, `signIn` returns the URL that starts the flow and opens it by default. To handle navigation yourself:
+
+```ts
+const url = await auth.signIn('github', { navigate: false })
+window.location.assign(url)
+```
+
+Options:
+
+- `redirectTo`: where to return after sign-in. Browser token clients accept a path or a URL on the current page's origin. Complete the flow in the same tab.
+- `navigate`: set to `false` to skip navigation.
+
+For [email sign-in](/providers/email/), call `signIn('email', { email })` to send a code. It returns a `challengeId`. Then call `signIn('email', { challengeId, code })` with the code the user entered.
+
+For OAuth, `linkAccount` also returns a URL and opens it by default. It takes the same navigation options and accepts link-only providers. In token mode, open the [one-time link URL](/guides/account-linking/#linking-from-a-native-or-bearer-token-app) within five minutes.
+
+### Signing out and unlinking
+
+`signOut()` clears the session in the client and calls `POST /signout`, which deletes the session cookie. A bearer token is only removed from the client: it stays valid until it expires. To end every session, call `signOut({ everywhere: true })`. See [Revoking sessions](/guides/session-management/#revoking-sessions).
+
+`unlinkAccount` throws a `GauClientError` when gau refuses: a user can't unlink their last account, the last account they can sign in with, or a provider listed in [`linking.preventUnlink`](/guides/configuration/#linkingpreventunlink). See [Account linking](/guides/account-linking/).
+
+### Cookie mode and token mode
+
+Cookie clients send cookies and ignore stored bearer tokens. Token clients send `Authorization: Bearer <token>` and omit cookies, even when there's no stored token.
+
+Match the client `strategy` to the server's [`session.strategy`](/guides/session-management/#session-strategy). The server default, `'auto'`, works for same-origin cookies and for clients that request tokens. For a separate frontend origin, use `strategy: 'token'` on the client. If the two origins can share cookies, you can instead keep the client in cookie mode, set `session.strategy: 'cookie'` on the server and pass a full URL as `redirectTo`. Add the frontend origin to the server's [`trustedOrigins`](/guides/configuration/#trustedorigins).
+
+A token-mode sign-in works like this:
+
+1. The client calls the provider route with a PKCE `code_challenge`.
+2. After sign-in, gau redirects back to `redirectTo` with a one-time `?code=` that expires after 60 seconds.
+3. The client exchanges the code at `POST /token` and saves the token in its `tokenStore`.
+
+In a browser the client handles `?code=` only for a pending token sign-in, `?linked=` only for a matching link, and `?error=` for either pending action. The action must have started in the same tab. `AuthProvider` and the Marko tag finish the sign-in when they mount. With the vanilla client, call [`handleRedirectCallback()`](/integrations/vanilla/#handle-the-redirect).
+
+With the default storage, tabs and windows on the same origin share the stored token. When one of them signs in or out, the client loads the session again. Cookie clients store the signed-in user's ID so other tabs notice when it changes. Storage keys include the server origin, auth path and mode.
+
+### `fetch`
+
+`fetch` from `useAuth()` calls your own API with the session:
+
+```ts
+const res = await auth.fetch('/api/items', {
   method: 'POST',
-  body: JSON.stringify({ data: 'value' }),
+  body: JSON.stringify({ name: 'New item' }),
 })
 ```
 
-**What it handles:**
-
-- Adds `Authorization: Bearer <token>` if a token is stored (Tauri/mobile)
-- Falls back to `credentials: 'include'` for cookie-based auth (web)
-- Auto-stores refreshed tokens from the `X-Refreshed-Token` header
+- In token mode, it adds `Authorization: Bearer <token>`, but only for URLs on the origin of `baseUrl` or an origin in `fetchOrigins`. It fetches any other URL unchanged, without the token.
+- For those origins, cookie mode sends cookies unless the request sets its own `credentials`. Token mode always omits them.
+- When a successful response from one of those origins has an `X-Refreshed-Token` header, it stores the new token. The final URL after redirects must also be on one of those origins.
 
 <Aside type="tip">
-  For pure web apps using cookies, you don't need `fetch` from useAuth, regular `fetch` with `credentials: 'include'`
-  works fine. This is mainly useful for Tauri/mobile apps that use bearer tokens.
+  In cookie mode, plain `fetch` with `credentials: 'include'` works too. `fetch` from `useAuth()` matters most in token mode.
 </Aside>
 
-See the [Middleware](/guides/middleware) guide for setting up automatic session refresh on the server.
+### Tauri
+
+In a Tauri app, sign-in and linking return to `<scheme>://oauth/callback`. Set `scheme` on the provider, the Marko tag or `createAuthClient`. Starting OAuth sign-in or linking without a `scheme` or an absolute `redirectTo` throws. See [Tauri](/runtimes/tauri/) for the full setup.

@@ -1,0 +1,139 @@
+---
+/**
+ * FileTree - collapsible file/directory tree from a nested <ul>.
+ *
+ * Usage:
+ *   <FileTree>
+ *   - src
+ *     - components
+ *       - **Header.astro**
+ *   - package.json
+ *   </FileTree>
+ *
+ * Entries with children, or a trailing `/`, are folders. `**name**` highlights an entry.
+ */
+import { cn } from "@/lib/cn";
+import { fileIcon, folderIcon } from "@/lib/file-icons";
+import type { HTMLAttributes } from "astro/types";
+
+interface Props extends HTMLAttributes<"div"> {}
+
+const { class: className, ...attrs } = Astro.props;
+
+const icon = (style: string, name = "") =>
+  `<span class="nb-file-icon ${name}" style="${style.replaceAll('"', "&quot;")}"></span>`;
+
+const html = (await Astro.slots.render("default"))
+  // Markdown turns the dots of [...slug] into an ellipsis.
+  .replaceAll("…", "...")
+  .replace(/<li>\s*([\s\S]*?)\s*(<ul>|<\/li>)/g, (_, label: string, end: string) => {
+    const name = label.replace(/<[^>]*>/g, "").trim();
+    const folder = name.replace(/\/$/, "");
+    const text = `<span class="ft-label">${label}</span>`;
+    if (end === "<ul>")
+      return `<li><details open><summary>${icon(folderIcon(folder, false), "ft-closed")}${icon(folderIcon(folder, true), "ft-open")}${text}</summary><ul>`;
+    return `<li class="ft-file">${icon(folder === name ? fileIcon(name) : folderIcon(folder, false))}${text}</li>`;
+  })
+  .replace(/<\/ul>\s*<\/li>/g, "</ul></details></li>");
+---
+
+<div class={cn("file-tree", className)} {...attrs} set:html={html} />
+
+<style>
+  .file-tree {
+    margin: 1rem 0;
+    border-radius: 0.5rem;
+    padding: 0.75rem 1rem;
+    font-family: var(--nb-font-mono);
+    font-size: 0.875rem;
+    line-height: 1;
+    background: var(--nb-card);
+    box-shadow: 0 0 0 1px var(--nb-border);
+  }
+
+  /* Inline any <p> wrappers from markdown */
+  .file-tree :global(p) { display: inline; margin: 0; }
+
+  .file-tree :global(ul) {
+    list-style: none;
+    margin: 0;
+    padding: 0 0 0 1.25rem;
+  }
+
+  .file-tree > :global(ul) { padding-left: 0; }
+
+  /* Guide lines on nested lists */
+  .file-tree :global(ul ul) { position: relative; }
+  .file-tree :global(ul ul)::before {
+    content: "";
+    position: absolute;
+    left: 0.4375rem;
+    top: 0;
+    bottom: 0.25rem;
+    width: 1px;
+    background: var(--nb-border);
+    pointer-events: none;
+  }
+
+  .file-tree :global(li) {
+    margin: 0;
+    padding: 0.0625rem 0;
+    color: var(--nb-foreground);
+  }
+
+  .file-tree :global(details) { margin: 0; }
+
+  .file-tree :global(:is(summary, .ft-file)) {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.3125rem 0.375rem;
+    margin: 0 -0.375rem;
+    border-radius: 0.375rem;
+  }
+
+  .file-tree :global(summary) {
+    cursor: pointer;
+    list-style: none;
+    user-select: none;
+    transition: background 0.12s ease;
+  }
+
+  .file-tree :global(summary::-webkit-details-marker) { display: none; }
+
+  .file-tree :global(summary:hover) {
+    background: var(--nb-accent);
+  }
+
+  /* The folder's chevron, and the space that keeps files aligned with it */
+  .file-tree :global(:is(summary, .ft-file))::before {
+    content: "";
+    flex-shrink: 0;
+    width: 0.875rem;
+    height: 0.875rem;
+  }
+
+  .file-tree :global(summary)::before {
+    background: var(--nb-muted-foreground);
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256'%3E%3Cpath d='m181.66 133.66l-80 80a8 8 0 0 1-11.32-11.32L164.69 128L90.34 53.66a8 8 0 0 1 11.32-11.32l80 80a8 8 0 0 1 0 11.32'/%3E%3C/svg%3E") center / contain no-repeat;
+    transition: transform 0.15s ease;
+  }
+
+  .file-tree :global(details[open] > summary)::before {
+    transform: rotate(90deg);
+  }
+
+  .file-tree :global(details[open] > summary > .ft-closed),
+  .file-tree :global(details:not([open]) > summary > .ft-open) {
+    display: none;
+  }
+
+  .file-tree :global(.ft-label) {
+    min-width: 0;
+    white-space: nowrap;
+  }
+
+  .file-tree :global(strong) {
+    font-weight: 600;
+  }
+</style>

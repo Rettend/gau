@@ -3,10 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 import { MemoryAdapter } from '../../src/adapters/memory/index'
 import { SESSION_COOKIE_NAME } from '../../src/core/cookies'
 import { createAuth } from '../../src/core/createAuth'
+import { sessionClaims } from '../handler'
 
 describe('issueSession', () => {
   const adapter = MemoryAdapter()
-  const secret = 'super-secret-hs256-key'
+  const secret = 'test-auth-secret-at-least-32-bytes'
   let es256Secret: string
 
   beforeEach(async () => {
@@ -23,7 +24,7 @@ describe('issueSession', () => {
   describe('basic functionality', () => {
     it('returns token, cookie, cookieName, and maxAge', async () => {
       const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' } })
-      const user = await auth.createUser({ name: 'Guest' })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
       const result = await auth.issueSession(user.id)
 
       expect(result.token).toBeDefined()
@@ -31,12 +32,12 @@ describe('issueSession', () => {
       expect(result.cookie).toBeDefined()
       expect(typeof result.cookie).toBe('string')
       expect(result.cookieName).toBe(SESSION_COOKIE_NAME)
-      expect(result.maxAge).toBe(auth.jwt.ttl) // default TTL
+      expect(result.maxAge).toBe(auth.session.ttl) // default TTL
     })
 
     it('returns a valid JWT token that can be validated', async () => {
       const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' } })
-      const user = await auth.createUser({ name: 'Guest', email: 'guest@example.com' })
+      const user = await auth.adapter.createUser({ name: 'Guest', email: 'guest@example.com' })
       const { token } = await auth.issueSession(user.id)
 
       const validated = await auth.validateSession(token)
@@ -48,7 +49,7 @@ describe('issueSession', () => {
 
     it('returns a properly formatted Set-Cookie header value', async () => {
       const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' } })
-      const user = await auth.createUser({ name: 'Guest' })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
       const { cookie, cookieName, token } = await auth.issueSession(user.id)
 
       // Cookie should start with the cookie name and contain the token
@@ -64,8 +65,8 @@ describe('issueSession', () => {
 
   describe('custom options', () => {
     it('respects custom TTL', async () => {
-      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256', ttl: 3600 } })
-      const user = await auth.createUser({ name: 'Guest' })
+      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' }, session: { ttl: 3600 } })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
 
       const customTtl = 60 // 1 minute
       const result = await auth.issueSession(user.id, { ttl: customTtl })
@@ -76,13 +77,13 @@ describe('issueSession', () => {
 
     it('includes custom data in the session token', async () => {
       const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' } })
-      const user = await auth.createUser({ name: 'Guest' })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
 
       const customData = { isGuest: true, source: 'invite' }
       const { token } = await auth.issueSession(user.id, { data: customData })
 
       // Verify the token contains the custom data
-      const payload = await auth.verifyJWT<{ sub: string, isGuest: boolean, source: string }>(token)
+      const payload = await sessionClaims<{ sub: string; isGuest: boolean; source: string }>(token, secret)
       expect(payload).not.toBeNull()
       expect(payload?.isGuest).toBe(true)
       expect(payload?.source).toBe('invite')
@@ -91,7 +92,7 @@ describe('issueSession', () => {
 
     it('includes both custom TTL and custom data', async () => {
       const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' } })
-      const user = await auth.createUser({ name: 'Guest' })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
 
       const result = await auth.issueSession(user.id, {
         ttl: 120,
@@ -100,7 +101,7 @@ describe('issueSession', () => {
 
       expect(result.maxAge).toBe(120)
 
-      const payload = await auth.verifyJWT<{ sub: string, deviceId: string }>(result.token)
+      const payload = await sessionClaims<{ sub: string; deviceId: string }>(result.token, secret)
       expect(payload?.deviceId).toBe('abc123')
     })
   })
@@ -108,7 +109,7 @@ describe('issueSession', () => {
   describe('cookie options inheritance', () => {
     it('uses default cookie options', async () => {
       const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' } })
-      const user = await auth.createUser({ name: 'Guest' })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
       const { cookie } = await auth.issueSession(user.id)
 
       // Default options
@@ -125,7 +126,7 @@ describe('issueSession', () => {
         jwt: { secret, algorithm: 'HS256' },
         cookies: { path: '/app', sameSite: 'strict' },
       })
-      const user = await auth.createUser({ name: 'Guest' })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
       const { cookie } = await auth.issueSession(user.id)
 
       expect(cookie).toContain('Path=/app')
@@ -136,7 +137,7 @@ describe('issueSession', () => {
   describe('token expiration', () => {
     it('creates a token that expires after the specified TTL', async () => {
       const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' } })
-      const user = await auth.createUser({ name: 'Guest' })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
 
       const ttl = 60 // 1 minute
       const { token } = await auth.issueSession(user.id, { ttl })
@@ -155,8 +156,13 @@ describe('issueSession', () => {
 
     it('uses default TTL when not specified', async () => {
       const defaultTtl = 3600
-      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256', ttl: defaultTtl } })
-      const user = await auth.createUser({ name: 'Guest' })
+      const auth = createAuth({
+        adapter,
+        providers: [],
+        jwt: { secret, algorithm: 'HS256' },
+        session: { ttl: defaultTtl },
+      })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
 
       const { token, maxAge } = await auth.issueSession(user.id)
       expect(maxAge).toBe(defaultTtl)
@@ -173,98 +179,10 @@ describe('issueSession', () => {
     })
   })
 
-  describe('use cases', () => {
-    it('works for guest login flow', async () => {
-      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' } })
-
-      // Create a guest user
-      const guestUser = await auth.createUser({ name: 'Guest User' })
-
-      // Issue a session for the guest
-      const { token, cookie, cookieName } = await auth.issueSession(guestUser.id, {
-        data: { isGuest: true },
-      })
-
-      // Validate the session
-      const session = await auth.validateSession(token)
-      expect(session?.user?.id).toBe(guestUser.id)
-
-      // Cookie can be used in response
-      expect(cookie.startsWith(`${cookieName}=`)).toBe(true)
-    })
-
-    it('works for invite redemption flow', async () => {
-      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' } })
-
-      // Invite creates a new user
-      const newUser = await auth.createUser({
-        name: 'Invited User',
-        email: 'invited@example.com',
-      })
-
-      // Immediately issue a session
-      const { token, cookie } = await auth.issueSession(newUser.id, {
-        data: { inviteId: 'inv_123', claimedAt: Date.now() },
-      })
-
-      // Validate
-      const session = await auth.validateSession(token)
-      expect(session?.user?.email).toBe('invited@example.com')
-
-      // Token contains invite metadata
-      const payload = await auth.verifyJWT<{ inviteId: string }>(token)
-      expect(payload?.inviteId).toBe('inv_123')
-
-      // Cookie is ready to set
-      expect(cookie.length).toBeGreaterThan(0)
-    })
-
-    it('works for admin impersonation', async () => {
-      const auth = createAuth({
-        adapter,
-        providers: [],
-        jwt: { secret, algorithm: 'HS256' },
-        roles: { adminRoles: ['admin'] },
-      })
-
-      // Admin creates a session for another user
-      const targetUser = await auth.createUser({ name: 'Target User' })
-      const { token } = await auth.issueSession(targetUser.id, {
-        data: { impersonatedBy: 'admin_user_id' },
-        ttl: 300, // Short TTL for impersonation
-      })
-
-      const session = await auth.validateSession(token)
-      expect(session?.user?.id).toBe(targetUser.id)
-
-      const payload = await auth.verifyJWT<{ impersonatedBy: string }>(token)
-      expect(payload?.impersonatedBy).toBe('admin_user_id')
-    })
-
-    it('works for device/session claiming', async () => {
-      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' } })
-
-      // Device presents a claim code, server validates and issues session
-      const user = await auth.createUser({ name: 'Device User' })
-      const { token, cookie } = await auth.issueSession(user.id, {
-        data: { deviceId: 'device_abc', claimCode: 'claim_xyz' },
-      })
-
-      const session = await auth.validateSession(token)
-      expect(session?.user?.id).toBe(user.id)
-
-      const payload = await auth.verifyJWT<{ deviceId: string, claimCode: string }>(token)
-      expect(payload?.deviceId).toBe('device_abc')
-      expect(payload?.claimCode).toBe('claim_xyz')
-
-      expect(cookie.length).toBeGreaterThan(0)
-    })
-  })
-
   describe('algorithm compatibility', () => {
     it('works with HS256', async () => {
       const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' } })
-      const user = await auth.createUser({ name: 'Test' })
+      const user = await auth.adapter.createUser({ name: 'Test' })
       const { token } = await auth.issueSession(user.id)
 
       const validated = await auth.validateSession(token)
@@ -273,7 +191,7 @@ describe('issueSession', () => {
 
     it('works with ES256', async () => {
       const auth = createAuth({ adapter, providers: [], jwt: { secret: es256Secret, algorithm: 'ES256' } })
-      const user = await auth.createUser({ name: 'Test' })
+      const user = await auth.adapter.createUser({ name: 'Test' })
       const { token } = await auth.issueSession(user.id)
 
       const validated = await auth.validateSession(token)
@@ -282,20 +200,19 @@ describe('issueSession', () => {
   })
 
   describe('edge cases', () => {
-    it('returns null session when validating token for non-existent user', async () => {
+    it('throws USER_NOT_FOUND for a user that does not exist', async () => {
       const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' } })
 
-      // Issue session for a non-existent user ID
-      const { token } = await auth.issueSession('non-existent-user-id')
-
-      // Token is valid JWT but user doesn't exist
-      const validated = await auth.validateSession(token)
-      expect(validated).toBeNull()
+      await expect(auth.issueSession('non-existent-user-id')).rejects.toMatchObject({
+        name: 'GauError',
+        code: 'USER_NOT_FOUND',
+        status: 400,
+      })
     })
 
     it('returns null session when user is deleted after session issued', async () => {
       const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' } })
-      const user = await auth.createUser({ name: 'Deletable' })
+      const user = await auth.adapter.createUser({ name: 'Deletable' })
       const { token } = await auth.issueSession(user.id)
 
       // Validate before delete - should work
@@ -303,7 +220,7 @@ describe('issueSession', () => {
       expect(validated?.user?.id).toBe(user.id)
 
       // Delete the user
-      await auth.deleteUser(user.id)
+      await auth.adapter.deleteUser(user.id)
 
       // Validate after delete - should return null
       validated = await auth.validateSession(token)
@@ -312,7 +229,7 @@ describe('issueSession', () => {
 
     it('handles empty custom data', async () => {
       const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' } })
-      const user = await auth.createUser({ name: 'Test' })
+      const user = await auth.adapter.createUser({ name: 'Test' })
       const { token } = await auth.issueSession(user.id, { data: {} })
 
       const validated = await auth.validateSession(token)
@@ -321,10 +238,10 @@ describe('issueSession', () => {
 
     it('handles zero TTL (token has no expiration)', async () => {
       const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' } })
-      const user = await auth.createUser({ name: 'Test' })
+      const user = await auth.adapter.createUser({ name: 'Test' })
       const { token, maxAge } = await auth.issueSession(user.id, { ttl: 0 })
 
-      expect(maxAge).toBe(0)
+      expect(maxAge).toBe(34560000)
 
       // TTL of 0 means no expiration claim - token is valid indefinitely
       // Advance time significantly
@@ -339,7 +256,7 @@ describe('issueSession', () => {
 
 describe('refreshSession', () => {
   const adapter = MemoryAdapter()
-  const secret = 'super-secret-hs256-key'
+  const secret = 'test-auth-secret-at-least-32-bytes'
 
   beforeEach(() => {
     vi.useFakeTimers()
@@ -351,8 +268,8 @@ describe('refreshSession', () => {
 
   describe('basic functionality', () => {
     it('returns a new token and cookie for a valid session', async () => {
-      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256', ttl: 3600 } })
-      const user = await auth.createUser({ name: 'Guest' })
+      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' }, session: { ttl: 3600 } })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
       const { token: originalToken } = await auth.issueSession(user.id)
 
       // Advance time so the new token has a different `iat` claim
@@ -367,8 +284,8 @@ describe('refreshSession', () => {
     })
 
     it('the refreshed token is valid', async () => {
-      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256', ttl: 3600 } })
-      const user = await auth.createUser({ name: 'Guest' })
+      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' }, session: { ttl: 3600 } })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
       const { token: originalToken } = await auth.issueSession(user.id)
 
       const refreshed = await auth.refreshSession(originalToken)
@@ -380,14 +297,17 @@ describe('refreshSession', () => {
 
   describe('preserves custom claims', () => {
     it('preserves isGuest and other custom claims', async () => {
-      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256', ttl: 3600 } })
-      const user = await auth.createUser({ name: 'Guest' })
+      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' }, session: { ttl: 3600 } })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
       const { token: originalToken } = await auth.issueSession(user.id, {
         data: { isGuest: true, source: 'button', deviceId: 'abc' },
       })
 
       const refreshed = await auth.refreshSession(originalToken)
-      const payload = await auth.verifyJWT<{ isGuest: boolean, source: string, deviceId: string }>(refreshed!.token)
+      const payload = await sessionClaims<{ isGuest: boolean; source: string; deviceId: string }>(
+        refreshed!.token,
+        secret,
+      )
 
       expect(payload?.isGuest).toBe(true)
       expect(payload?.source).toBe('button')
@@ -398,8 +318,8 @@ describe('refreshSession', () => {
   describe('extends expiration', () => {
     it('extends session that was about to expire', async () => {
       const ttl = 60
-      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256', ttl } })
-      const user = await auth.createUser({ name: 'Guest' })
+      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' }, session: { ttl } })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
       const { token: originalToken } = await auth.issueSession(user.id)
 
       // Advance to 50 seconds (almost expired)
@@ -422,8 +342,8 @@ describe('refreshSession', () => {
     })
 
     it('respects custom TTL override', async () => {
-      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256', ttl: 3600 } })
-      const user = await auth.createUser({ name: 'Guest' })
+      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' }, session: { ttl: 3600 } })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
       const { token: originalToken } = await auth.issueSession(user.id)
 
       const refreshed = await auth.refreshSession(originalToken, { ttl: 60 })
@@ -441,8 +361,8 @@ describe('refreshSession', () => {
     })
 
     it('returns null for expired token', async () => {
-      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256', ttl: 60 } })
-      const user = await auth.createUser({ name: 'Guest' })
+      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' }, session: { ttl: 60 } })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
       const { token } = await auth.issueSession(user.id)
 
       // Advance past expiration
@@ -454,10 +374,10 @@ describe('refreshSession', () => {
 
     it('returns null for deleted user', async () => {
       const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' } })
-      const user = await auth.createUser({ name: 'Guest' })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
       const { token } = await auth.issueSession(user.id)
 
-      await auth.deleteUser(user.id)
+      await auth.adapter.deleteUser(user.id)
 
       const result = await auth.refreshSession(token)
       expect(result).toBeNull()
@@ -467,9 +387,9 @@ describe('refreshSession', () => {
   describe('use case: guest session keep-alive', () => {
     it('keeps guest sessions alive indefinitely with periodic refresh', async () => {
       const ttl = 60 * 60 * 24 * 30 // 30 days
-      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256', ttl } })
-      const user = await auth.createUser({ name: 'Guest' })
-      let { token } = await auth.issueSession(user.id, { data: { isGuest: true } })
+      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' } })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
+      let { token } = await auth.issueSession(user.id, { data: { isGuest: true }, ttl })
 
       // Simulate 6 months of periodic refreshes (every 15 days)
       for (let i = 0; i < 12; i++) {
@@ -480,7 +400,7 @@ describe('refreshSession', () => {
         token = refreshed!.token
 
         // Verify guest claim is preserved
-        const payload = await auth.verifyJWT<{ isGuest: boolean }>(token)
+        const payload = await sessionClaims<{ isGuest: boolean }>(token, secret)
         expect(payload?.isGuest).toBe(true)
       }
 
@@ -493,8 +413,8 @@ describe('refreshSession', () => {
   describe('threshold option', () => {
     it('returns null when below threshold (fast path)', async () => {
       const ttl = 3600 // 1 hour
-      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256', ttl } })
-      const user = await auth.createUser({ name: 'Guest' })
+      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' }, session: { ttl } })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
       const { token } = await auth.issueSession(user.id)
 
       // Only 10 minutes elapsed (below 50% threshold)
@@ -506,8 +426,8 @@ describe('refreshSession', () => {
 
     it('refreshes when above threshold', async () => {
       const ttl = 3600 // 1 hour
-      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256', ttl } })
-      const user = await auth.createUser({ name: 'Guest' })
+      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' }, session: { ttl } })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
       const { token } = await auth.issueSession(user.id)
 
       // 35 minutes elapsed (above 50% threshold)
@@ -520,8 +440,8 @@ describe('refreshSession', () => {
 
     it('refreshes at exactly threshold boundary', async () => {
       const ttl = 3600 // 1 hour
-      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256', ttl } })
-      const user = await auth.createUser({ name: 'Guest' })
+      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' }, session: { ttl } })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
       const { token } = await auth.issueSession(user.id)
 
       // Exactly at 50% (30 minutes)
@@ -533,8 +453,8 @@ describe('refreshSession', () => {
     })
 
     it('always refreshes without threshold option', async () => {
-      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256', ttl: 3600 } })
-      const user = await auth.createUser({ name: 'Guest' })
+      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' }, session: { ttl: 3600 } })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
       const { token } = await auth.issueSession(user.id)
 
       // Immediately (0 minutes elapsed)
@@ -544,26 +464,20 @@ describe('refreshSession', () => {
       expect(result).not.toBeNull()
     })
 
-    it('uses custom ttl for threshold calculation', async () => {
-      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256', ttl: 3600 } })
-      const user = await auth.createUser({ name: 'Guest' })
+    it('measures the threshold against the original session even when changing its lifetime', async () => {
+      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' }, session: { ttl: 3600 } })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
       const { token } = await auth.issueSession(user.id)
 
-      // 20 minutes elapsed - below 50% of 1 hour, but above 50% of custom 30 min TTL
       vi.advanceTimersByTime(20 * 60 * 1000)
-
-      // With default TTL (1 hour), this would be below threshold
-      const result1 = await auth.refreshSession(token, { threshold: 0.5 })
-      expect(result1).toBeNull()
-
-      // With custom TTL (30 min), this is above threshold
-      const result2 = await auth.refreshSession(token, { threshold: 0.5, ttl: 1800 })
-      expect(result2).not.toBeNull()
+      expect(await auth.refreshSession(token, { threshold: 0.5, ttl: 1800 })).toBeNull()
+      vi.advanceTimersByTime(10 * 60 * 1000)
+      expect((await auth.refreshSession(token, { threshold: 0.5, ttl: 10800 }))?.maxAge).toBe(10800)
     })
 
     it('ignores invalid threshold values', async () => {
-      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256', ttl: 3600 } })
-      const user = await auth.createUser({ name: 'Guest' })
+      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' }, session: { ttl: 3600 } })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
       const { token } = await auth.issueSession(user.id)
 
       vi.advanceTimersByTime(1000)
@@ -587,8 +501,8 @@ describe('refreshSession', () => {
 
     it('works with guest session keep-alive optimization', async () => {
       const ttl = 60 * 60 * 24 * 30 // 30 days
-      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256', ttl } })
-      const user = await auth.createUser({ name: 'Guest' })
+      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' }, session: { ttl } })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
       let { token } = await auth.issueSession(user.id, { data: { isGuest: true } })
 
       // Day 1-14: below 50% threshold, no refresh
@@ -602,18 +516,20 @@ describe('refreshSession', () => {
       vi.advanceTimersByTime(24 * 60 * 60 * 1000)
       const refreshed = await auth.refreshSession(token, { threshold: 0.5 })
       expect(refreshed).not.toBeNull()
+      expect(refreshed?.maxAge).toBe(ttl)
       token = refreshed!.token
 
       // Verify custom claims preserved
-      const payload = await auth.verifyJWT<{ isGuest: boolean }>(token)
+      const payload = await sessionClaims<{ isGuest: boolean; exp: number; iat: number }>(token, secret)
       expect(payload?.isGuest).toBe(true)
+      expect(payload!.exp - payload!.iat).toBe(ttl)
     })
   })
 
   describe('request overload', () => {
     it('refreshes from Cookie and reports source=cookie', async () => {
-      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256', ttl: 3600 } })
-      const user = await auth.createUser({ name: 'Guest' })
+      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' }, session: { ttl: 3600 } })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
       const { token: originalToken } = await auth.issueSession(user.id)
 
       vi.advanceTimersByTime(1000)
@@ -630,8 +546,8 @@ describe('refreshSession', () => {
     })
 
     it('refreshes from Authorization header and reports source=bearer', async () => {
-      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256', ttl: 3600 } })
-      const user = await auth.createUser({ name: 'Guest' })
+      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' }, session: { ttl: 3600 } })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
       const { token: originalToken } = await auth.issueSession(user.id)
 
       vi.advanceTimersByTime(1000)
@@ -646,8 +562,8 @@ describe('refreshSession', () => {
     })
 
     it('reports source=token when passing a raw token string', async () => {
-      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256', ttl: 3600 } })
-      const user = await auth.createUser({ name: 'Guest' })
+      const auth = createAuth({ adapter, providers: [], jwt: { secret, algorithm: 'HS256' }, session: { ttl: 3600 } })
+      const user = await auth.adapter.createUser({ name: 'Guest' })
       const { token: originalToken } = await auth.issueSession(user.id)
 
       vi.advanceTimersByTime(1000)

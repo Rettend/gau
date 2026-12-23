@@ -1,134 +1,216 @@
 ---
-title: Account Linking
-description: How gau can link multiple OAuth providers to a single user account, either automatically or manually.
+title: Account linking
+description: Link several sign-in methods to one user, automatically by verified email or from a settings page.
 ---
 
-import { Steps, Tabs, TabItem } from '@astrojs/starlight/components'
-import Aside from 'starlight-plugin-icons/components/Aside.astro'
+import { Tabs, TabItem } from '@/components'
 
-`gau` allows users to connect multiple OAuth providers (e.g., GitHub and Google) to a single user account. This provides a seamless experience, allowing them to sign in with any of their linked providers to access the same account.
+A user can have one account per provider and sign in with any linked provider that allows sign-in. An account is linked to a user in one of two ways:
 
-This can be done in two ways:
-- **Automatic Linking**: `gau` can automatically link accounts based on a shared, verified email address when a user signs in.
-- **Manual Linking**: Authenticated users can manually link or unlink providers from their account settings page.
+- **Automatically**, when someone signs in with a provider whose verified email matches an existing user's verified email.
+- **Explicitly**, when a signed-in user links a provider from your app, for example on a settings page.
 
-## Automatic Account Linking
+Configure both with the [`linking`](/guides/configuration/#linking) option in `createAuth`:
 
-`gau` has an **automatic account linking** feature, configured via the `autoLink` option in `createAuth`.
+```ts
+import { createAuth } from '@rttnd/gau'
 
-When an existing user signs in with a new provider, `gau` can automatically associate this new sign-in with their existing account.
+export const auth = createAuth({
+  // adapter, providers and jwt
+  linking: {
+    byVerifiedEmail: true,
+    allowDifferentEmails: true,
+    updateUserInfoOnLink: false,
+    preventUnlink: [],
+  },
+})
+```
 
-### How It Works
+These are the defaults.
 
-<Steps>
+| Option | Default | Effect |
+| --- | --- | --- |
+| `byVerifiedEmail` | `true` | Link a sign-in to an existing user when both have verified the same email. |
+| `allowDifferentEmails` | `true` | Allow explicit links to a provider whose email differs from the user's email. |
+| `updateUserInfoOnLink` | `false` | On explicit links, overwrite the user's name and image with the provider's. When `false`, gau only fills a missing name or image. |
+| `preventUnlink` | `[]` | Protect existing links to the listed providers. |
 
-  1.  **Check for Existing Account**: When a user signs in, `gau` first checks if an account already exists for that user with the specific OAuth provider. If so, it logs them in.
+## One account per provider
 
-  2.  **Check for Email to Link**: If no account is found for that provider, `gau` looks at the email address returned by the new OAuth provider. It then checks if any user in your database already has that same email address.
+A user can have one account per provider. Linking a second account of a provider the user already has fails with `ACCOUNT_ALREADY_LINKED`. To switch accounts, the user unlinks the first one and then links the other. Signing in with the account they already have, or linking it again, works and updates its stored tokens.
 
-  3.  **Link or Create**:
-      -   If a user with that email already exists, `gau` will **link** the new OAuth sign-in to that existing user record.
-      -   If no user with that email is found, a **new user** is created.
+## Automatic linking
 
-</Steps>
+When someone signs in without a session, gau decides what to do in this order:
 
-This means a user can sign in with GitHub, sign out, and then sign back in with Google, and they will be logged into the same account, as long as both services use the same verified email address.
+1. If the provider account is already linked to a user, it signs in that user. If the user has no email, gau saves the provider's verified email, unless it belongs to someone else.
+2. If the provider's email belongs to an existing user, it links the account to that user and signs them in. This happens only when the provider verified the email, the existing user's email is verified too, `byVerifiedEmail` is on, and the provider allows it. Otherwise it refuses the sign-in.
+3. If no user has the email, it creates a new user. The new user gets the provider's email only if the provider verified it.
 
-### Configuration
+In step 2, gau refuses the sign-in with `EMAIL_ALREADY_EXISTS` when:
 
-You can control this behavior with the [`autoLink`](/guides/configuration#autolink) option in `createAuth`.
+- The provider didn't verify the email, the existing user's email isn't verified, `byVerifiedEmail` is `false`, or the provider sets `allowEmailAutoLink: false`. The user can sign in to their existing account and link the provider from there.
+- The existing user already has a different account of the same provider. The user signs in with that account instead.
 
-- **`'verifiedEmail'` (Default)**: Only links if the new provider's email is verified.
-- **`'always'`**: Links if emails match, even if not verified.
-- **`false`**: No auto-linking. Each new provider creates a new user.
+An unverified address never triggers automatic linking. For example, Facebook addresses never count as verified. [Google](/providers/google/#email-and-tokens) and [Microsoft](/providers/microsoft/#when-the-email-counts-as-verified) each require specific evidence. Use the `verifiedEmail` from [`onBeforeSignIn`](/guides/hooks/#onbeforesignin) when enforcing rules for the current attempt.
 
-## Manual Account Linking
+## Link and unlink from your app
 
-In addition to automatic linking, `gau` provides functions for users to manually manage their linked accounts, for example from a profile or settings page.
-
-The `useAuth` hook (available in client integrations) exposes `linkAccount` and `unlinkAccount` functions.
-
-### Configuration
-
-You can control manual linking behavior with the [`allowDifferentEmails`](/guides/configuration#allowdifferentemails) and [`updateUserInfoOnLink`](/guides/configuration#updateuserinfoonlink) options   in `createAuth`.
-
-### `linkAccount`
-
-This function initiates the OAuth flow to connect an additional provider to the currently logged-in user's account.
-
-<Tabs syncKey="framework">
-  <TabItem label="SvelteKit">
-    ```svelte title="+page.svelte"
-    <script>
-      import { useAuth } from '@rttnd/gau/client/svelte'
-      const auth = useAuth()
-    </script>
-
-    <button onclick={() => auth.linkAccount('google')}>
-      Connect Google Account
-    </button>
-    ```
-  </TabItem>
-  <TabItem label="SolidStart">
-    ```tsx title="LinkButton.tsx"
-    import { useAuth } from '@rttnd/gau/client/solid'
-
-    export function LinkButton() {
-      const { linkAccount } = useAuth()
-
-      return (
-        <button onClick={() => linkAccount('google')}>
-          Connect Google Account
-        </button>
-      )
-    }
-    ```
-  </TabItem>
-</Tabs>
-
-
-### `unlinkAccount`
-
-This function removes a linked provider from the user's account.
+The client's `linkAccount` starts linking a provider to the signed-in user, and `unlinkAccount` removes one. Show a connect button only for IDs in `linkProviders`. For an account in `accounts`, check `canUnlink` before offering to disconnect it.
 
 <Tabs syncKey="framework">
   <TabItem label="SvelteKit">
     ```svelte title="+page.svelte"
-    <script>
+    <script lang="ts">
       import { useAuth } from '@rttnd/gau/client/svelte'
+
       const auth = useAuth()
+      const google = $derived(auth.session.accounts?.find(account => account.provider === 'google'))
     </script>
 
-    <button onclick={() => auth.unlinkAccount('google')}>
-      Disconnect Google Account
-    </button>
+    {#if google}
+      <button disabled={!google.canUnlink} onclick={() => auth.unlinkAccount('google')}>Disconnect Google</button>
+    {:else if auth.session.linkProviders?.includes('google')}
+      <button onclick={() => auth.linkAccount('google')}>Connect Google</button>
+    {/if}
     ```
   </TabItem>
-  <TabItem label="SolidStart">
-    ```tsx title="UnlinkButton.tsx"
+  <TabItem label="Solid">
+    ```tsx title="GoogleConnection.tsx"
     import { useAuth } from '@rttnd/gau/client/solid'
+    import { Show } from 'solid-js'
 
-    export function UnlinkButton() {
-      const { unlinkAccount } = useAuth()
+    export function GoogleConnection() {
+      const auth = useAuth()
+      const google = () => auth.session().accounts?.find(account => account.provider === 'google')
 
       return (
-        <button onClick={() => unlinkAccount('google')}>
-          Disconnect Google Account
-        </button>
+        <>
+          <Show when={google()}>
+            <button disabled={!google()?.canUnlink} onClick={() => auth.unlinkAccount('google')}>Disconnect Google</button>
+          </Show>
+          <Show when={auth.session().linkProviders?.includes('google')}>
+            <button onClick={() => auth.linkAccount('google')}>Connect Google</button>
+          </Show>
+        </>
       )
     }
     ```
   </TabItem>
+  <TabItem label="Marko">
+    ```marko title="+page.marko"
+    import GauAuth from "@rttnd/gau/client/marko/Auth.marko";
+
+    <GauAuth/auth session=$global.data.session/>
+    <const/google=auth.session.accounts?.find(account => account.provider === "google")>
+
+    <if=google>
+      <button disabled=!google.canUnlink onClick() { auth.unlinkAccount("google"); }>Disconnect Google</button>
+    </if>
+    <else if=auth.session.linkProviders?.includes("google")>
+      <button onClick() { auth.linkAccount("google"); }>Connect Google</button>
+    </else>
+    ```
+  </TabItem>
+  <TabItem label="Astro">
+    A link connects a provider without client code. Disconnecting needs the vanilla client:
+
+    ```astro title="src/pages/account.astro"
+    ---
+    export const prerender = false
+
+    const { accounts, linkProviders } = await Astro.locals.getSession()
+    const google = accounts?.find(account => account.provider === 'google')
+    ---
+
+    {google && <button id="disconnect" disabled={!google.canUnlink}>Disconnect Google</button>}
+    {linkProviders.includes('google') && (
+      <a href="/api/auth/link/google?redirectTo=/account" data-astro-reload>Connect Google</a>
+    )}
+
+    <script>
+      import { createAuthClient } from '@rttnd/gau/client/vanilla'
+
+      const auth = createAuthClient({ baseUrl: '/api/auth' })
+
+      document.querySelector('#disconnect')?.addEventListener('click', async () => {
+        await auth.unlinkAccount('google')
+        window.location.reload()
+      })
+    </script>
+    ```
+
+    In a Svelte or Solid island, use the code from that tab.
+  </TabItem>
+  <TabItem label="Vanilla">
+    ```ts title="src/client/account.ts"
+    import { auth } from './auth'
+
+    const button = document.querySelector<HTMLButtonElement>('#google')!
+
+    function render() {
+      const { accounts, linkProviders } = auth.session
+      const google = accounts?.find(account => account.provider === 'google')
+
+      button.hidden = !google && !linkProviders.includes('google')
+      button.disabled = google?.canUnlink === false
+      button.textContent = google ? 'Disconnect Google' : 'Connect Google'
+      button.onclick = () => google ? auth.unlinkAccount('google') : auth.linkAccount('google')
+    }
+
+    auth.onSessionChange(render)
+    render()
+    ```
+
+    `auth` is the client from the [vanilla client](/integrations/vanilla/#create-the-client) setup.
+  </TabItem>
+  <TabItem label="Bun.serve">
+    Use the [vanilla client](/integrations/vanilla/) in the browser, as in the Vanilla tab.
+  </TabItem>
+  <TabItem label="Elysia">
+    Use the [vanilla client](/integrations/vanilla/) in the browser, as in the Vanilla tab.
+  </TabItem>
 </Tabs>
 
-`gau` prevents users from unlinking their last remaining account.
+For OAuth, `linkAccount` opens the returned URL by default. It takes the same [`redirectTo` and `navigate` options](/integrations/#signing-in) as `signIn`. Linking keeps the current session and never signs the user in again. A browser app returns to `redirectTo` with its session unchanged.
 
-<Aside type="caution">
-  #### Unlinking Behavior
+An explicit link fails when:
 
-  By default, `gau` allows linking accounts even if they have different primary email addresses. You can enforce matching emails during manual linking with the `allowDifferentEmails: false` configuration. When an account is unlinked, `gau` will currently reset the user's `email` to `null` and `emailVerified` to `false`.
+- The provider account belongs to another user (`ACCOUNT_ALREADY_LINKED`).
+- The user already has a different account of that provider (`ACCOUNT_ALREADY_LINKED`).
+- `allowDifferentEmails` is `false` and the provider's email differs from the user's email (`EMAIL_MISMATCH`).
+- An email login belongs to another user, or the user has no email and the provider's verified address belongs to someone else (`EMAIL_ALREADY_EXISTS`).
+- The session is an [impersonation](/advanced/user-impersonation/) session.
 
-  Because of this, it's a good practice to prompt the user to sign in again after unlinking an account. A new sign-in will automatically re-populate the user's primary email from one of the remaining linked accounts.
+When a link succeeds, gau also sets the user's email from the provider if the user has none and the provider verified it, and marks the user's email as verified when the provider verified the same address.
 
-  This behavior will be better and configurable in a future update.
-</Aside>
+### Link-only providers
+
+Providers with `linkOnly: true` can only be linked to a signed-in user. They don't count as sign-in methods, and starting a sign-in with them fails with `LINK_ONLY_PROVIDER`.
+
+To link extra access for a provider users already sign in with, such as Xbox scopes for Microsoft, add the provider again with its own `id` and `linkOnly: true`. See [One provider with several configurations](/guides/configuration/#one-provider-with-several-configurations). It stores a separate account, so it can be a different account from the one the user signs in with.
+
+### Unlinking
+
+gau refuses to unlink:
+
+- The user's last account (`CANNOT_UNLINK_LAST_ACCOUNT`).
+- The user's last sign-in method (`CANNOT_UNLINK_LAST_LOGIN`). Link-only providers and providers that aren't configured don't count as sign-in methods.
+- A provider listed in [`linking.preventUnlink`](/guides/configuration/#linkingpreventunlink) (`CANNOT_UNLINK_REQUIRED_PROVIDER`). Users don't have to link a required provider, but once they have, they can't unlink it.
+
+Unlinking sets the user's `emailVerified` to `false`, unless they still have an [email login](/providers/email/) for the same address. The email address itself stays. While it is unverified, the user can't be found by automatic linking. Signing in again with a provider that verifies the same address marks it verified again.
+
+On the server, `auth.unlinkAccount(userId, provider)` applies the rules above. Use `POST /unlink/:provider` for user requests so gau also checks the session's permissions.
+
+## Linking from a native or bearer-token app
+
+An app that authenticates with a bearer token, such as a native app or a token-mode web app, can't hand its session to the system browser. The gau clients handle this flow for you. A custom client follows these steps:
+
+1. Call `GET /link/:provider?redirect=false` with `Authorization: Bearer <token>` and no cookies. Include `redirectTo` for the return to your app. To select token mode on the same origin with the default server strategy, also send a [PKCE challenge](/guides/security/#pkce). The response is `{ url }`, a link with a one-time `link_code` that is valid for five minutes, or until the app's session ends if that is sooner.
+2. Open `url` in a browser. gau shows a confirmation page that names the account and the provider, with **Link account** and **Cancel**. The page works as long as the `link_code` does. It is skipped when the browser is already signed in to the same account.
+3. **Link account** goes to the provider. **Cancel** returns to the app with `error=access_denied`.
+4. After the provider, the link returns to the app with `linked=<provider>` instead of a code. Refresh the session at that point. Don't call `POST /token`.
+
+Every link that would end with a token session, such as a link from a token-mode web app or one returning to a custom scheme, returns with `linked=<provider>`. When the link was started by a browser client in the same tab, the client removes it from the URL and refreshes the session.
+
+If the browser is signed in to a different account, gau refuses the link. Sign out in that browser or start the link from the app again. [Revoking the user's sessions](/guides/session-management/#revoking-sessions) also stops links that aren't finished yet.

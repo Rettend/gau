@@ -1,24 +1,24 @@
 import type { RequestEvent } from '@sveltejs/kit'
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
-import { NULL_SESSION, REFRESHED_TOKEN_HEADER, SESSION_COOKIE_NAME } from '../../src/core'
-import { createRefreshHandle, SvelteKitAuth } from '../../src/sveltekit/index'
+import { REFRESHED_TOKEN_HEADER } from '../../src'
+import { SESSION_COOKIE_NAME } from '../../src/core/cookies'
+import { SvelteKitAuth } from '../../src/sveltekit/index'
 
 const mockAuth = {
   providerMap: new Map(),
+  plugins: [],
   signJWT: vi.fn(),
   validateSession: vi.fn(),
+  refreshSession: vi.fn(),
+  basePath: '/api/auth',
+  cookieOptions: {},
+  session: { ttl: 604800, strategy: 'auto', refresh: { threshold: 0.5 } },
+  development: false,
 } as any
 
-vi.mock('../../src/core', async (importOriginal) => {
-  const mod = await importOriginal<typeof import('../../src/core')>()
-  return {
-    ...mod,
-    createAuth: vi.fn(() => mockAuth),
-    createHandler: vi.fn(() => (request: Request) => {
-      return new Response(`Handled by core for ${request.method}`)
-    }),
-  }
-})
+vi.mock('../../src/core/handler', () => ({
+  createHandler: vi.fn(() => (request: Request) => new Response(`Handled by core for ${request.method}`)),
+}))
 
 describe('svelteKitAuth', () => {
   afterEach(() => {
@@ -27,20 +27,21 @@ describe('svelteKitAuth', () => {
   })
 
   it('should return GET, POST, and OPTIONS handlers', () => {
-    const { GET, POST, OPTIONS } = SvelteKitAuth({ providers: [] } as any)
+    const { GET, POST, OPTIONS } = SvelteKitAuth(mockAuth)
     expect(GET).toBeInstanceOf(Function)
     expect(POST).toBeInstanceOf(Function)
     expect(OPTIONS).toBeInstanceOf(Function)
   })
 
-  it('should accept an auth instance', () => {
-    const authInstance = { providerMap: new Map(), signJWT: vi.fn() } as any
-    const { GET } = SvelteKitAuth(authInstance)
-    expect(GET).toBeInstanceOf(Function)
+  it('returns the session accessors next to the hook', async () => {
+    const { getSession, getServerSession } = SvelteKitAuth(mockAuth)
+    const request = new Request('http://localhost/')
+    expect(await getServerSession(request)).toBeNull()
+    expect(await getSession(request)).toMatchObject({ user: null, accounts: null })
   })
 
   it('handlers should call the core handler', async () => {
-    const { GET, POST, OPTIONS } = SvelteKitAuth({ providers: [] } as any)
+    const { GET, POST, OPTIONS } = SvelteKitAuth(mockAuth)
     const request = new Request('http://localhost/api/auth/github')
     const getResponse = await GET({ request } as RequestEvent)
     expect(await getResponse.text()).toBe('Handled by core for GET')
@@ -53,10 +54,10 @@ describe('svelteKitAuth', () => {
   })
 
   describe('handle hook', () => {
-    const { handle } = SvelteKitAuth({ providers: [] } as any)
+    const { handle } = SvelteKitAuth(mockAuth)
 
     it('should add getSession to event.locals', async () => {
-      const event = { locals: {} } as RequestEvent
+      const event = { request: new Request('http://localhost/'), locals: {} } as RequestEvent
       const resolve = vi.fn()
       await handle({ event, resolve })
       expect(event.locals).toHaveProperty('getSession')
@@ -71,7 +72,7 @@ describe('svelteKitAuth', () => {
       const resolve = vi.fn()
       await handle({ event, resolve })
       const session = await (event.locals as any).getSession()
-      expect(session).toEqual({ ...NULL_SESSION, providers: [] })
+      expect(session).toEqual({ user: null, session: null, accounts: null, providers: [], linkProviders: [] })
     })
 
     it('getSession should include configured providers in null-session fallback', async () => {
@@ -90,8 +91,11 @@ describe('svelteKitAuth', () => {
       await localHandle({ event, resolve })
 
       await expect((event.locals as any).getSession()).resolves.toEqual({
-        ...NULL_SESSION,
+        user: null,
+        session: null,
+        accounts: null,
         providers: ['github', 'google'],
+        linkProviders: [],
       })
     })
 
@@ -109,7 +113,7 @@ describe('svelteKitAuth', () => {
       const session = await (event.locals as any).getSession()
 
       expect(mockAuth.validateSession).toHaveBeenCalledWith('test-token')
-      expect(session).toEqual({ user: { id: '1' }, session: { sub: '1' }, accounts: [], providers: [] })
+      expect(session).toEqual({ user: { id: '1' }, session: { sub: '1' }, accounts: [], providers: [], linkProviders: [] })
     })
 
     it('getSession should validate session from Authorization header', async () => {
@@ -126,20 +130,20 @@ describe('svelteKitAuth', () => {
       const session = await (event.locals as any).getSession()
 
       expect(mockAuth.validateSession).toHaveBeenCalledWith('test-token-header')
-      expect(session).toEqual({ user: { id: '2' }, session: { sub: '2' }, accounts: [], providers: [] })
+      expect(session).toEqual({ user: { id: '2' }, session: { sub: '2' }, accounts: [], providers: [], linkProviders: [] })
     })
 
-    it('getSession should hide session id while getServerSession keeps it', async () => {
+    it('getSession should hide private claims while getServerSession keeps them', async () => {
       const event = {
         locals: {},
         request: new Request('http://localhost', {
-          headers: { Authorization: 'Bearer token-with-id' },
+          headers: { Authorization: 'Bearer token-with-claims' },
         }),
       } as RequestEvent
       const resolve = vi.fn()
       mockAuth.validateSession.mockResolvedValueOnce({
         user: { id: '3' },
-        session: { id: 'jwt-token', sub: '3', iat: 111, exp: 222 },
+        session: { privateClaim: 'secret', sub: '3', iat: 111, exp: 222 },
         accounts: [{ provider: 'github', providerAccountId: '123', accessToken: 'secret-token' }],
       })
 
@@ -148,11 +152,11 @@ describe('svelteKitAuth', () => {
       const serverSession = await (event.locals as any).getServerSession()
       const clientSession = await (event.locals as any).getSession()
 
-      expect(serverSession.session).toEqual({ id: 'jwt-token', sub: '3', iat: 111, exp: 222 })
+      expect(serverSession.session).toEqual({ privateClaim: 'secret', sub: '3', iat: 111, exp: 222 })
       expect(serverSession.accounts).toEqual([{ provider: 'github', providerAccountId: '123', accessToken: 'secret-token' }])
       expect(clientSession.session).toEqual({ sub: '3', iat: 111, exp: 222 })
       expect(clientSession.session).not.toHaveProperty('id')
-      expect(clientSession.accounts).toEqual([{ provider: 'github', providerAccountId: '123' }])
+      expect(clientSession.accounts).toEqual([{ provider: 'github', providerAccountId: '123', canUnlink: false }])
       expect(mockAuth.validateSession).toHaveBeenCalledTimes(1)
     })
 
@@ -163,7 +167,7 @@ describe('svelteKitAuth', () => {
         signJWT: vi.fn(),
         validateSession: vi.fn().mockResolvedValue({
           user: { id: '4' },
-          session: { id: 'jwt-token', sub: '4', iat: 111, exp: 222 },
+          session: { sub: '4', iat: 111, exp: 222 },
           accounts: [{ provider: 'github', providerAccountId: '123', accessToken: 'secret-token' }],
         }),
       } as any
@@ -182,17 +186,16 @@ describe('svelteKitAuth', () => {
       const serverSession = await (event.locals as any).getServerSession()
       const clientSession = await (event.locals as any).getSession()
 
-      expect(serverSession.session).toEqual({ id: 'jwt-token', sub: '4', iat: 111, exp: 222 })
+      expect(serverSession.session).toEqual({ sub: '4', iat: 111, exp: 222 })
       expect(serverSession.accounts).toEqual([{ provider: 'github', providerAccountId: '123', accessToken: 'secret-token' }])
-      expect(serverSession.providers).toEqual(['github', 'google'])
       expect(clientSession.session).toEqual({ sub: '4', iat: 111, exp: 222 })
       expect(clientSession.session).not.toHaveProperty('id')
-      expect(clientSession.accounts).toEqual([{ provider: 'github', providerAccountId: '123' }])
+      expect(clientSession.accounts).toEqual([{ provider: 'github', providerAccountId: '123', canUnlink: false }])
       expect(clientSession.providers).toEqual(['github', 'google'])
       expect(authInstance.validateSession).toHaveBeenCalledTimes(1)
     })
 
-    it('getSession should return null if validation fails', async () => {
+    it('getSession should return a guest for a rejected token', async () => {
       const event = {
         locals: {},
         request: new Request('http://localhost', {
@@ -200,17 +203,17 @@ describe('svelteKitAuth', () => {
         }),
       } as RequestEvent
       const resolve = vi.fn()
-      mockAuth.validateSession.mockRejectedValueOnce(new Error('Invalid token'))
+      mockAuth.validateSession.mockResolvedValueOnce(null)
 
       await handle({ event, resolve })
       const session = await (event.locals as any).getSession()
 
       expect(mockAuth.validateSession).toHaveBeenCalledWith('bad-token')
-      expect(session).toEqual({ ...NULL_SESSION, providers: [] })
+      expect(session).toEqual({ user: null, session: null, accounts: null, providers: [], linkProviders: [] })
     })
 
     it('should call resolve with the event', async () => {
-      const event = { locals: {} } as RequestEvent
+      const event = { request: new Request('http://localhost/'), locals: {} } as RequestEvent
       const resolve = vi.fn(() => new Response('resolved'))
       const response = await handle({ event, resolve })
       expect(resolve).toHaveBeenCalledWith(event)
@@ -234,7 +237,7 @@ describe('svelteKitAuth', () => {
       const s2 = await (event.locals as any).getSession()
       const s3 = await (event.locals as any).getSession()
 
-      expect(s1).toEqual({ user: { id: 'memo' }, session: { sub: 'memo' }, accounts: [], providers: [] })
+      expect(s1).toEqual({ user: { id: 'memo' }, session: { sub: 'memo' }, accounts: [], providers: [], linkProviders: [] })
       expect(s2).toEqual(s1)
       expect(s3).toEqual(s1)
       // Should only validate once despite 3 calls
@@ -276,15 +279,14 @@ describe('svelteKitAuth', () => {
   })
 })
 
-describe('createRefreshHandle', () => {
+describe('SvelteKit session refresh', () => {
   afterEach(() => {
     vi.clearAllMocks()
   })
 
   it('sets Set-Cookie when refreshed source is cookie', async () => {
     const authInstance = {
-      providerMap: new Map(),
-      signJWT: vi.fn(),
+      ...mockAuth,
       refreshSession: vi.fn().mockResolvedValue({
         token: 'new-token',
         cookie: 'cookie-value',
@@ -294,7 +296,7 @@ describe('createRefreshHandle', () => {
       }),
     } as any
 
-    const handle = createRefreshHandle(authInstance, { threshold: 0.5 })
+    const { handle } = SvelteKitAuth(authInstance)
     const event = { request: new Request('http://localhost/'), locals: {} } as any
     const resolve = vi.fn(async () => new Response('ok'))
 
@@ -305,8 +307,7 @@ describe('createRefreshHandle', () => {
 
   it('sets X-Refreshed-Token when refreshed source is bearer', async () => {
     const authInstance = {
-      providerMap: new Map(),
-      signJWT: vi.fn(),
+      ...mockAuth,
       refreshSession: vi.fn().mockResolvedValue({
         token: 'new-token',
         cookie: 'cookie-value',
@@ -316,7 +317,7 @@ describe('createRefreshHandle', () => {
       }),
     } as any
 
-    const handle = createRefreshHandle(authInstance)
+    const { handle } = SvelteKitAuth(authInstance)
     const event = { request: new Request('http://localhost/'), locals: {} } as any
     const resolve = vi.fn(async () => new Response('ok'))
 

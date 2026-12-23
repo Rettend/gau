@@ -1,14 +1,22 @@
 import type { Auth } from '../../../src/core/createAuth'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
-import {
-  CALLBACK_URI_COOKIE_NAME,
-  CSRF_COOKIE_NAME,
-  PKCE_COOKIE_NAME,
-  SESSION_COOKIE_NAME,
-} from '../../../src/core/cookies'
+import { SESSION_COOKIE_NAME } from '../../../src/core/cookies'
 import { ErrorCodes } from '../../../src/core/errors'
+import { createAuth } from '../../../src/core/createAuth'
+import { toClientSession } from '../../../src'
+import { MemoryAdapter } from '../../../src/adapters/memory'
 import { handleSignIn, handleSignOut } from '../../../src/core/handlers/login'
-import { mockProvider, setup } from '../../handler'
+import { createHandler } from '../../../src/core/handler'
+import { GitHub } from '../../../src/oauth'
+import {
+  mockProvider,
+  OAUTH_COOKIE_PREFIX,
+  readOAuthCookie,
+  readPageRedirect,
+  setup,
+  startedOAuthCookie,
+} from '../../handler'
+import { linkAccount } from '../../adapters/accounts'
 
 describe('login handlers', () => {
   let auth: Auth
@@ -30,35 +38,71 @@ describe('login handlers', () => {
       expect(response.headers.get('Location')).toBe('https://provider.com/auth')
 
       const cookies = response.headers.getSetCookie()
-      expect(cookies.some(c => c.startsWith(CSRF_COOKIE_NAME))).toBe(true)
-      expect(cookies.some(c => c.startsWith(PKCE_COOKIE_NAME))).toBe(true)
-      expect(cookies.some(c => c.startsWith(CALLBACK_URI_COOKIE_NAME))).toBe(true)
+      expect(cookies).toEqual([startedOAuthCookie])
+      expect(cookies[0]).toMatch(/Max-Age=600.*Path=\/.*HttpOnly.*Secure.*SameSite=Lax/)
     })
 
-    it('clears stale linking cookie during normal sign-in', async () => {
-      const request = new Request('http://localhost/api/auth/mock')
-      request.headers.set('Cookie', `__gau-linking-token=stale`)
-      const response = await handleSignIn(request, auth, 'mock')
+    it.each([2, 3])('keeps up to two other unfinished attempts (%i pending)', async (count) => {
+      const names = Array.from({ length: count }, (_, index) => `${OAUTH_COOKIE_PREFIX}${String(index).repeat(16)}`)
+      const request = new Request('http://localhost/api/auth/mock', {
+        headers: { Cookie: [...names, 'other'].map((name) => `${name}=pending`).join('; ') },
+      })
+      const cookies = (await handleSignIn(request, auth, 'mock')).headers.getSetCookie()
 
-      const cookies = response.headers.getSetCookie()
-      expect(cookies.some(c => c.startsWith('__gau-linking-token=') && c.includes('Max-Age=0'))).toBe(true)
+      expect(
+        cookies.filter((cookie) => cookie.includes('=; Max-Age=0')).map((cookie) => cookie.split('=', 1)[0]),
+      ).toEqual(count > 2 ? names : [])
+      expect(cookies.at(-1)).toEqual(startedOAuthCookie)
     })
 
     it('should handle redirectTo parameter', async () => {
       const request = new Request('http://localhost/api/auth/mock?redirectTo=/dashboard')
-      await handleSignIn(request, auth, 'mock')
+      const response = await handleSignIn(request, auth, 'mock')
 
-      const state = mockProvider.getAuthorizationUrl.mock.calls[0][0]
-      const decodedRedirect = atob(state.split('.')[1])
-      expect(decodedRedirect).toBe('/dashboard')
+      const { state } = mockProvider.getAuthorizationUrl.mock.calls[0][0]
+      expect(state).toMatch(/^[A-Za-z0-9_-]{43}$/)
+      const callback = await createHandler(auth)(new Request(`http://localhost/api/auth/callback/mock?error=access_denied&state=${state}`, {
+        headers: { Cookie: readOAuthCookie(response) },
+      }))
+      expect(readPageRedirect(await callback.text())).toBe('/dashboard')
     })
 
-    it('should handle callbackUri parameter', async () => {
-      const request = new Request('http://localhost/api/auth/mock?callbackUri=app://callback')
-      await handleSignIn(request, auth, 'mock')
+    it('ignores callbackUri and profile query parameters', async () => {
+      auth = setup({ providers: [{ ...mockProvider, redirectUri: 'https://app.example/callback' }] }).auth
+      const response = await handleSignIn(
+        new Request(`http://localhost/api/auth/mock?callbackUri=${encodeURIComponent('https://evil.example/callback')}&profile=work`), auth, 'mock',
+      )
+      expect(response.status).toBe(302)
+      expect(mockProvider.getAuthorizationUrl).toHaveBeenCalledOnce()
+      const context = mockProvider.getAuthorizationUrl.mock.calls[0]![0]
+      expect(context.callbackUri).toBe('https://app.example/callback')
+      expect(Object.keys(context).sort()).toEqual(['callbackUri', 'codeVerifier', 'params', 'request', 'state'])
+    })
 
-      const options = mockProvider.getAuthorizationUrl.mock.calls[0][2]
-      expect(options?.redirectUri).toBe('app://callback')
+    it('uses the server-configured callback URI with a built-in OAuth provider', async () => {
+      const redirectUri = 'https://app.example/custom/github'
+      auth = setup({ providers: [GitHub({ clientId: 'test-id', clientSecret: 'test-secret', redirectUri })] }).auth
+      for (const query of ['', `?callbackUri=${encodeURIComponent('https://evil.example/callback')}`]) {
+        const response = await handleSignIn(new Request(`https://app.example/api/auth/github${query}`), auth, 'github')
+        expect(response.status).toBe(302)
+        expect(new URL(response.headers.get('Location')!).searchParams.get('redirect_uri')).toBe(redirectUri)
+      }
+    })
+
+    it('builds the default OAuth callback from baseURL, not request or forwarded hosts', async () => {
+      const auth = createAuth({
+        adapter: MemoryAdapter(),
+        providers: [GitHub({ clientId: 'test-id', clientSecret: 'test-secret' })],
+        baseURL: 'https://app.example/prefix',
+        jwt: { secret: 'test-auth-secret-at-least-32-bytes' },
+      })
+      const response = await handleSignIn(new Request('http://spoof.example/api/auth/github', {
+        headers: { Host: 'spoof.example', 'X-Forwarded-Host': 'forwarded.example' },
+      }), auth, 'github')
+      expect(response.status).toBe(302)
+      expect(new URL(response.headers.get('Location')!).searchParams.get('redirect_uri')).toBe(
+        'https://app.example/prefix/api/auth/callback/github',
+      )
     })
 
     it('should return JSON with auth URL if redirect=false', async () => {
@@ -80,22 +124,32 @@ describe('login handlers', () => {
       })
     })
 
-    it('should return 400 for invalid redirectTo URL', async () => {
-      const request = new Request('http://localhost/api/auth/mock?redirectTo=//invalid-url')
+    it.each([
+      '//invalid-url',
+      'javascript:alert(1)',
+      'JavaScript:alert(1)',
+      ' javascript:alert(1)',
+      '\x01javascript:alert(1)',
+      'data:text/html,example',
+      'gau://oauth/callback',
+      '',
+    ])('rejects invalid or unconfigured redirectTo values: %j', async (redirectTo) => {
+      const request = new Request(`http://localhost/api/auth/mock?redirectTo=${encodeURIComponent(redirectTo)}`)
       await expect(handleSignIn(request, auth, 'mock')).rejects.toMatchObject({
         code: ErrorCodes.INVALID_REDIRECT_URL,
       })
+      expect(mockProvider.getAuthorizationUrl).not.toHaveBeenCalled()
     })
 
     it('should return 400 for untrusted redirectTo host', async () => {
       const request = new Request('http://localhost/api/auth/mock?redirectTo=https://evil.com')
       await expect(handleSignIn(request, auth, 'mock')).rejects.toMatchObject({
-        code: ErrorCodes.UNTRUSTED_HOST,
+        code: ErrorCodes.INVALID_REDIRECT_URL,
       })
     })
 
     it('should allow trusted redirectTo host', async () => {
-      const request = new Request('http://localhost/api/auth/mock?redirectTo=https://trusted.app.com/profile')
+      const request = new Request(`http://localhost/api/auth/mock?redirectTo=https://trusted.app.com/profile&code_challenge=${'a'.repeat(43)}`)
       const response = await handleSignIn(request, auth, 'mock')
       expect(response.status).toBe(302)
     })
@@ -106,11 +160,42 @@ describe('login handlers', () => {
       expect(response.status).toBe(302)
     })
 
-    it('should allow any host if trustHosts is "all"', async () => {
-      auth.trustHosts = 'all'
-      const request = new Request('http://localhost/api/auth/mock?redirectTo=https://any.host.com/profile')
-      const response = await handleSignIn(request, auth, 'mock')
-      expect(response.status).toBe(302)
+    describe('foreign redirect targets with a client code_challenge', () => {
+      const challenge = 'A'.repeat(43)
+      const start = (auth: Auth, redirectTo: string) => handleSignIn(new Request(
+        `https://app.example/api/auth/mock?redirectTo=${encodeURIComponent(redirectTo)}&code_challenge=${challenge}`,
+      ), auth, 'mock')
+      const configure = (options: object) => createAuth({
+        adapter: MemoryAdapter(), providers: [mockProvider], jwt: { secret: 'test-auth-secret-at-least-32-bytes' }, ...options,
+      })
+
+      it.each([
+        ['the default configuration', {}],
+        ['CORS disabled', { cors: false }],
+        ['development', { development: true }],
+        ['other trusted origins', { trustedOrigins: ['https://app.example.com', 'http://tauri.localhost', 'tauri://localhost'] }],
+        ['redirect schemes', { redirectSchemes: ['myapp:'] }],
+      ])('rejects the redirect at sign-in start with %s', async (_, options) => {
+        await expect(start(configure(options), 'https://attacker.example/steal')).rejects.toMatchObject({
+          code: ErrorCodes.INVALID_REDIRECT_URL,
+        })
+        expect(mockProvider.getAuthorizationUrl).not.toHaveBeenCalled()
+      })
+
+      it('accepts the redirect only when the origin is listed in trustedOrigins', async () => {
+        const response = await start(configure({ trustedOrigins: ['https://attacker.example'] }), 'https://attacker.example/steal')
+        expect(response.status).toBe(302)
+      })
+    })
+
+    it.each([
+      ['a token session', 'token', '/profile'],
+      ['another host', 'auto', 'https://trusted.app.com/profile'],
+    ] as const)('requires a client challenge before leaving for the provider: %s', async (_name, strategy, redirectTo) => {
+      auth = setup({ session: { strategy } }).auth
+      const request = new Request(`http://localhost/api/auth/mock?redirectTo=${encodeURIComponent(redirectTo)}`)
+      await expect(handleSignIn(request, auth, 'mock')).rejects.toMatchObject({ code: ErrorCodes.PKCE_CHALLENGE_MISSING })
+      expect(mockProvider.getAuthorizationUrl).not.toHaveBeenCalled()
     })
 
     it('should return 400 for a provider that does not exist', async () => {
@@ -120,37 +205,8 @@ describe('login handlers', () => {
       })
     })
 
-    it('should apply profile scopes and redirectUri overrides', async () => {
-      auth.profiles = {
-        mock: {
-          lite: { scopes: ['read:litescope', 'email'] },
-          mobile: { redirectUri: 'app://mobile-callback' },
-        },
-      }
-
-      const req1 = new Request('http://localhost/api/auth/mock?profile=lite')
-      await handleSignIn(req1, auth, 'mock')
-      const call1Options = mockProvider.getAuthorizationUrl.mock.calls.at(-1)?.[2]
-      expect(call1Options?.scopes).toEqual(['read:litescope', 'email'])
-
-      const req2 = new Request('http://localhost/api/auth/mock?profile=mobile')
-      await handleSignIn(req2, auth, 'mock')
-      const call2Options = mockProvider.getAuthorizationUrl.mock.calls.at(-1)?.[2]
-      expect(call2Options?.redirectUri).toBe('app://mobile-callback')
-    })
-
-    it('should return 400 for unknown profile name', async () => {
-      auth.profiles = { mock: { lite: { scopes: ['read:litescope'] } } }
-      const request = new Request('http://localhost/api/auth/mock?profile=unknown')
-      await expect(handleSignIn(request, auth, 'mock')).rejects.toMatchObject({
-        code: ErrorCodes.UNKNOWN_PROFILE,
-        status: 400,
-      })
-    })
-
     it('should block sign-in when provider is link-only', async () => {
-      const provider = auth.providerMap.get('mock')!
-      provider.linkOnly = true
+      auth = setup({ providers: [{ ...mockProvider, linkOnly: true }] }).auth
 
       const request = new Request('http://localhost/api/auth/mock')
       await expect(handleSignIn(request, auth, 'mock')).rejects.toMatchObject({
@@ -159,38 +215,103 @@ describe('login handlers', () => {
       })
     })
 
-    it('should block sign-in when selected profile is link-only', async () => {
-      auth.profiles = { mock: { locked: { linkOnly: true } } }
-      const request = new Request('http://localhost/api/auth/mock?profile=locked')
-      await expect(handleSignIn(request, auth, 'mock')).rejects.toMatchObject({
-        code: ErrorCodes.LINK_ONLY_PROVIDER,
-        status: 400,
+    describe('native loopback redirects (RFC 8252 §7.3)', () => {
+      const challenge = 'a'.repeat(43)
+
+      beforeEach(() => {
+        ({ auth } = setup({ allowLoopbackRedirects: true }))
+      })
+
+      it.each([
+        'http://127.0.0.1:49152/gau/callback',
+        'http://[::1]:49152/gau/callback',
+      ])('rejects a loopback redirectTo unless allowLoopbackRedirects is set: %s', async (redirectTo) => {
+        auth = setup().auth
+        const request = new Request(`http://localhost/api/auth/mock?redirectTo=${encodeURIComponent(redirectTo)}&code_challenge=${challenge}`)
+        await expect(handleSignIn(request, auth, 'mock')).rejects.toMatchObject({
+          code: ErrorCodes.INVALID_REDIRECT_URL,
+        })
+        expect(mockProvider.getAuthorizationUrl).not.toHaveBeenCalled()
+      })
+
+      it.each([
+        'http://127.0.0.1:49152/gau/callback',
+        'http://127.0.0.1:1/gau/callback?state=client-state',
+        'http://[::1]:49152/gau/callback',
+      ])('accepts a loopback redirectTo with a client challenge: %s', async (redirectTo) => {
+        const request = new Request(`http://localhost/api/auth/mock?redirectTo=${encodeURIComponent(redirectTo)}&code_challenge=${challenge}`)
+        const response = await handleSignIn(request, auth, 'mock')
+        expect(response.status).toBe(302)
+      })
+
+      it.each([
+        'http://127.0.0.1:49152/gau/callback',
+        'http://[::1]:49152/gau/callback',
+      ])('rejects a loopback redirectTo without a client challenge: %s', async (redirectTo) => {
+        const request = new Request(`http://localhost/api/auth/mock?redirectTo=${encodeURIComponent(redirectTo)}`)
+        await expect(handleSignIn(request, auth, 'mock')).rejects.toMatchObject({
+          code: ErrorCodes.PKCE_CHALLENGE_MISSING,
+        })
+        expect(mockProvider.getAuthorizationUrl).not.toHaveBeenCalled()
+      })
+
+      it.each([
+        'http://localhost:123/gau/callback',
+        'http://127.0.0.1.evil.example:123/gau/callback',
+        'http://user@127.0.0.1:1/gau/callback',
+        'http://127.0.0.1/gau/callback',
+      ])('rejects loopback lookalikes even with a client challenge: %s', async (redirectTo) => {
+        const request = new Request(`http://localhost/api/auth/mock?redirectTo=${encodeURIComponent(redirectTo)}&code_challenge=${challenge}`)
+        await expect(handleSignIn(request, auth, 'mock')).rejects.toMatchObject({
+          code: ErrorCodes.INVALID_REDIRECT_URL,
+        })
+      })
+
+      it('does not allow https loopback redirects with a client challenge (plain http only)', async () => {
+        const request = new Request(`http://localhost/api/auth/mock?redirectTo=${encodeURIComponent('https://127.0.0.1:1/gau/callback')}&code_challenge=${challenge}`)
+        await expect(handleSignIn(request, auth, 'mock')).rejects.toMatchObject({
+          code: ErrorCodes.INVALID_REDIRECT_URL,
+        })
       })
     })
 
-    it('should forward profile params and query prompt to provider and set provider-options cookie', async () => {
-      // Add profile with params; also pass prompt via query
-      auth.profiles = { mock: { pro: { params: { a: '1', b: '2' } } } }
-      const request = new Request('http://localhost/api/auth/mock?profile=pro&prompt=login&redirect=false')
+    it('forwards the query prompt without a separate options cookie', async () => {
+      const request = new Request('http://localhost/api/auth/mock?prompt=login&redirect=false')
       const response = await handleSignIn(request, auth, 'mock')
 
       expect(response.status).toBe(200)
-      const options = mockProvider.getAuthorizationUrl.mock.calls.at(-1)?.[2]
-      expect(options?.params).toMatchObject({ a: '1', b: '2', prompt: 'login' })
+      const options = mockProvider.getAuthorizationUrl.mock.calls.at(-1)?.[0]
+      expect(options?.params).toEqual({ prompt: 'login' })
 
-      const cookies = response.headers.getSetCookie()
-      // Should include provider options cookie
-      const providerCookie = cookies.find(c => c.startsWith('__gau-provider-options='))
-      expect(providerCookie).toBeTruthy()
-
-      // Decode and inspect stored data (Base64 JSON)
-      const encoded = providerCookie!.split('=')[1].split(';')[0]
-      const decoded = JSON.parse(atob(encoded))
-      expect(decoded.params).toMatchObject({ a: '1', b: '2', prompt: 'login' })
+      expect(response.headers.getSetCookie()).toEqual([startedOAuthCookie])
     })
   })
 
   describe('handleSignOut', () => {
+    it.each(['//localhost/dashboard', '/.//dashboard', 'http://localhost//dashboard', 'https://localhost/dashboard'])(
+      'rejects ambiguous and cross-origin sign-out redirects: %s',
+      async (redirectTo) => {
+        const request = new Request(`http://localhost/api/auth/signout?redirectTo=${encodeURIComponent(redirectTo)}`, {
+          method: 'POST',
+        })
+        await expect(handleSignOut(request, auth)).rejects.toMatchObject({ code: ErrorCodes.INVALID_REDIRECT_URL })
+      },
+    )
+
+    it('builds the sign-out redirect from baseURL, not the internal request URL', async () => {
+      const auth = createAuth({
+        adapter: MemoryAdapter(), providers: [mockProvider], jwt: { secret: 'test-auth-secret-at-least-32-bytes' },
+        baseURL: 'https://app.example/prefix',
+      })
+      const request = new Request('http://internal:3000/api/auth/signout?redirectTo=/', { method: 'POST' })
+      const response = await handleSignOut(request, auth)
+      expect(response.status).toBe(303)
+      expect(response.headers.get('Location')).toBe('https://app.example/')
+      await expect(handleSignOut(new Request(`http://internal:3000/api/auth/signout?redirectTo=${encodeURIComponent('http://internal:3000/')}`, {
+        method: 'POST',
+      }), auth)).rejects.toMatchObject({ code: ErrorCodes.INVALID_REDIRECT_URL })
+    })
+
     it('should clear the session cookie', async () => {
       const request = new Request('http://localhost/api/auth/signout', {
         method: 'POST',
@@ -203,19 +324,20 @@ describe('login handlers', () => {
       const data = await response.json()
       expect(data.message).toBe('Signed out')
 
-      const cookieHeader = response.headers.get('Set-Cookie')
+      const cookieHeader = response.headers.getSetCookie().find(cookie => cookie.startsWith(`${SESSION_COOKIE_NAME}=`))
       expect(cookieHeader).toContain(`${SESSION_COOKIE_NAME}=;`)
       expect(cookieHeader).toContain('Max-Age=0')
-      expect(cookieHeader).toContain('SameSite=None')
+      expect(cookieHeader).toContain('SameSite=Lax')
       expect(cookieHeader).toContain('Secure')
     })
 
     it('should clear the session cookie in development mode', async () => {
-      auth.development = true
+      auth = setup({ development: true }).auth
+      const sessionName = '__gau-session-token'
       const request = new Request('http://localhost/api/auth/signout', {
         method: 'POST',
       })
-      request.headers.set('Cookie', `${SESSION_COOKIE_NAME}=some-token`)
+      request.headers.set('Cookie', `${sessionName}=some-token`)
 
       const response = await handleSignOut(request, auth)
 
@@ -223,24 +345,27 @@ describe('login handlers', () => {
       const data = await response.json()
       expect(data.message).toBe('Signed out')
 
-      const cookieHeader = response.headers.get('Set-Cookie')
-      expect(cookieHeader).toContain(`${SESSION_COOKIE_NAME}=;`)
+      const cookieHeader = response.headers.getSetCookie().find(cookie => cookie.startsWith(`${sessionName}=`))
+      expect(cookieHeader).toContain(`${sessionName}=;`)
       expect(cookieHeader).toContain('Max-Age=0')
       expect(cookieHeader).toContain('SameSite=Lax')
       expect(cookieHeader).not.toContain('Secure')
     })
 
-    it('should also clear the linking cookie', async () => {
+    it('clears every unfinished attempt', async () => {
       const request = new Request('http://localhost/api/auth/signout', {
         method: 'POST',
       })
-      request.headers.set('Cookie', `${SESSION_COOKIE_NAME}=some-token; __gau-linking-token=leftover`)
+      request.headers.set(
+        'Cookie',
+        `${SESSION_COOKIE_NAME}=some-token; ${OAUTH_COOKIE_PREFIX}${'a'.repeat(16)}=x; ${OAUTH_COOKIE_PREFIX}${'b'.repeat(16)}=x`,
+      )
 
       const response = await handleSignOut(request, auth)
 
-      const cookieHeader = response.headers.get('Set-Cookie')!
-      expect(cookieHeader).toContain('__gau-linking-token=;')
-      expect(cookieHeader).toContain('Max-Age=0')
+      const cookies = response.headers.getSetCookie()
+      for (const id of ['a', 'b'])
+        expect(cookies).toContainEqual(expect.stringContaining(`${OAUTH_COOKIE_PREFIX}${id.repeat(16)}=; Max-Age=0`))
     })
 
     it('should sign out even with no session', async () => {
@@ -251,6 +376,46 @@ describe('login handlers', () => {
       expect(response.status).toBe(200)
       const data = await response.json()
       expect(data.message).toBe('Signed out')
+    })
+
+    it.each([false, true])('observes sign-out with one validation (everywhere=%s)', async (everywhere) => {
+      const onError = vi.fn()
+      const onSignOut = vi.fn<NonNullable<Auth['hooks']['onSignOut']>>()
+      auth = setup({ hooks: { onError, onSignOut } }).auth
+      const user = await auth.adapter.createUser({})
+      await linkAccount(auth.adapter, { userId: user.id, provider: 'mock', providerAccountId: '123', accessToken: 'secret' })
+      const { token } = await auth.issueSession(user.id, { data: { privateClaim: 'secret' } })
+      const request = new Request(`http://localhost/api/auth/signout?everywhere=${everywhere}`, {
+        method: 'POST', headers: { Cookie: `${SESSION_COOKIE_NAME}=${token}` },
+      })
+      const validate = vi.spyOn(auth, 'validateSession')
+      const cause = new Error('observer failed')
+      onSignOut.mockImplementation(async (context) => {
+        expect(context.auth).toBe(auth)
+        expect(context.request).toBe(request)
+        expect(validate).toHaveBeenCalledTimes(everywhere ? 1 : 0)
+        expect(context.cookies.toHeaders().getSetCookie()).toContainEqual(expect.stringContaining(`${SESSION_COOKIE_NAME}=;`))
+        const server = await context.getServerSession()
+        const client = toClientSession(server, context.auth)
+        expect(client.user?.id).toBe(user.id)
+        expect(client.session).not.toHaveProperty('privateClaim')
+        expect(client.accounts).toEqual([{ provider: 'mock', providerAccountId: '123', canUnlink: false }])
+        expect(server?.session.privateClaim).toBe('secret')
+        expect(server?.accounts[0]?.accessToken).toBe('secret')
+        expect(await context.getServerSession()).toBe(server)
+        context.cookies.set('signed-out', 'yes')
+        throw cause
+      })
+
+      const response = await handleSignOut(request, auth)
+      expect(response.status).toBe(200)
+      expect(onSignOut).toHaveBeenCalledOnce()
+      expect(validate).toHaveBeenCalledExactlyOnceWith(token)
+      expect(onError).toHaveBeenCalledExactlyOnceWith({
+        error: expect.objectContaining({ code: ErrorCodes.AUTH_HOOK_FAILED, cause }), request,
+      })
+      expect(response.headers.getSetCookie()).toContainEqual(expect.stringContaining('signed-out=yes'))
+      if (everywhere) expect(await auth.validateSession(token)).toBeNull()
     })
   })
 })

@@ -1,17 +1,15 @@
 <script lang='ts'>
-  import type { Provider } from '$lib/auth'
+  import { dev } from '$app/environment'
   import { env as publicEnv } from '$env/dynamic/public'
-  import { endImpersonation, getUsers, startImpersonation, toggleRole } from '$lib/admin.remote'
+  import { getUsers, toggleRole } from '$lib/admin.remote'
   import { useAuth } from '$lib/auth'
   import { offlineDemoLogin } from '$lib/offline.remote'
+  import { isImpersonating as isImpersonationSession } from '@rttnd/gau/plugins/impersonation/client'
   import SessionDetails from '../../../example-shared/SessionDetails.svelte'
 
   const auth = useAuth()
 
-  $inspect(auth.session)
-
-  type ProvidersMeta = Record<Provider, { label: string, icon: string }>
-  type ProviderLists = { linkedProviders: Provider[], unlinkedProviders: Provider[] }
+  type ProvidersMeta = Record<string, { label: string, icon: string }>
 
   const providers: ProvidersMeta = {
     github: { label: 'GitHub', icon: 'i-ph:github-logo' },
@@ -21,34 +19,15 @@
     discord: { label: 'Discord', icon: 'i-ph:discord-logo-bold' },
   }
 
-  const { linkedProviders, unlinkedProviders } = $derived.by<ProviderLists>(() => {
-    const allProviders = (auth.session?.providers ?? []) as Provider[]
-    if (!auth.session?.user) {
-      return {
-        linkedProviders: [],
-        unlinkedProviders: allProviders,
-      }
-    }
-
-    const linked = (auth.session.accounts ?? []).map((account: { provider: Provider }) => account.provider)
-    const unlinked = allProviders.filter((provider: Provider) => !linked.includes(provider))
-
-    return {
-      linkedProviders: linked,
-      unlinkedProviders: unlinked,
-    }
-  })
-
   let impersonating = $state(false)
   let offlineLoginPending = $state(false)
   let offlineLoginError = $state<string | null>(null)
 
-  const offlineDemoEnabled = publicEnv.PUBLIC_ENABLE_OFFLINE_DEMO_LOGIN === 'true'
+  const offlineDemoEnabled = dev && publicEnv.PUBLIC_ENABLE_OFFLINE_DEMO_LOGIN === 'true'
 
-  const users = $derived(auth.session?.user?.isAdmin ? getUsers() : null)
-
-  const isImpersonating = $derived(auth.session?.session?.impersonatedBy != null)
-  const impersonatedBy = $derived(auth.session?.session?.impersonatedBy as string | undefined)
+  const isImpersonating = $derived(isImpersonationSession(auth.session.session))
+  const users = $derived(!isImpersonating && auth.session.user?.isAdmin ? getUsers() : null)
+  const impersonatedBy = $derived(auth.session.session?.impersonatedBy)
 
   async function handleToggleRole() {
     await toggleRole()
@@ -58,8 +37,7 @@
   async function impersonateUser(targetUserId: string) {
     impersonating = true
     try {
-      await startImpersonation({ targetUserId, reason: 'Testing from example app' })
-      await auth.refresh()
+      await auth.startImpersonation(targetUserId, { reason: 'Testing from example app', ttl: 60 * 30 })
     }
     catch (err) {
       console.error('Impersonation failed:', err)
@@ -69,8 +47,7 @@
 
   async function stopImpersonating() {
     try {
-      await endImpersonation()
-      await auth.refresh()
+      await auth.endImpersonation()
     }
     catch (err) {
       console.error('End impersonation failed:', err)
@@ -134,18 +111,18 @@
       </div>
 
       <!-- Admin Controls -->
-      {#if !isImpersonating}
+      {#if !isImpersonating && (dev || auth.session.user.isAdmin)}
         <div class='p-4 border border-zinc-700 rounded bg-zinc-800/30 space-y-4'>
           <h3 class='text-lg text-zinc-300 tracking-wider'>Impersonation Testing</h3>
 
-          <div class='flex gap-4 items-center'>
+          {#if dev}
             <button
               class='text-amber-200 px-4 py-2 border border-amber-900/30 rounded bg-amber-900/20 transition-all duration-200 hover:border-amber-800/50 hover:bg-amber-900/40'
               onclick={handleToggleRole}
             >
               Toggle Role ({auth.session.user.role === 'admin' ? 'admin → user' : 'user → admin'})
             </button>
-          </div>
+          {/if}
 
           {#if auth.session.user.isAdmin && users}
             <div class='space-y-2'>
@@ -190,31 +167,32 @@
         <div>
           <h3 class='text-lg tracking-wider mb-2'>Linked Accounts</h3>
           <div class='example-row'>
-            {#each linkedProviders as provider}
+            {#each auth.session.accounts ?? [] as { provider, canUnlink } (provider)}
               <div class='px-4 py-2 border border-emerald-900/30 rounded bg-zinc-800 flex gap-2 items-center justify-center'>
-                <div class={`${providers[provider as Provider]?.icon} size-5`}></div>
-                <p>{providers[provider as Provider]?.label ?? provider}</p>
+                <div class={`${providers[provider]?.icon ?? ''} size-5`}></div>
+                <p>{providers[provider]?.label ?? provider}</p>
                 <button
-                  class='i-ph:x-bold transition-colors hover:text-red-500'
-                  aria-label='Unlink account'
-                  onclick={() => auth.unlinkAccount(provider as Provider)}
+                  class='i-ph:x-bold transition-colors hover:text-red-500 disabled:opacity-30'
+                  aria-label={`Unlink ${providers[provider]?.label ?? provider}`}
+                  disabled={!canUnlink}
+                  onclick={() => auth.unlinkAccount(provider)}
                 >
                 </button>
               </div>
             {/each}
           </div>
         </div>
-        {#if unlinkedProviders.length > 0}
+        {#if auth.session.linkProviders?.length}
           <div>
             <h3 class='text-lg tracking-wider mb-2'>Link More Accounts</h3>
             <div class='example-row'>
-              {#each unlinkedProviders as provider}
+              {#each auth.session.linkProviders as provider (provider)}
                 <button
                   class='px-4 py-2 border border-emerald-900/30 rounded bg-zinc-800 flex gap-2 transition-all duration-200 items-center justify-center hover:border-emerald-800/50 hover:bg-zinc-700'
-                  onclick={() => auth.linkAccount(provider as Provider)}
+                  onclick={() => auth.linkAccount(provider)}
                 >
-                  <div class={`${providers[provider as Provider]?.icon} size-5`}></div>
-                  <p>{providers[provider as Provider]?.label ?? provider}</p>
+                  <div class={`${providers[provider]?.icon ?? ''} size-5`}></div>
+                  <p>{providers[provider]?.label ?? provider}</p>
                 </button>
               {/each}
             </div>
@@ -234,13 +212,16 @@
           </button>
         {/if}
         <div class='example-row'>
-          {#each unlinkedProviders as provider}
+          {#each auth.session.providers as provider (provider)}
             <button
               class='px-4 py-2 border border-emerald-900/30 rounded bg-zinc-800 flex gap-2 transition-all duration-200 items-center justify-center hover:border-emerald-800/50 hover:bg-zinc-700'
-              onclick={() => auth.signIn(provider as Provider)}
+              onclick={() => auth.signIn(provider)}
             >
-              <div class={`${providers[provider as Provider]?.icon} size-5`}></div>
-              <p>{providers[provider as Provider]?.label ?? provider}</p>
+              <div class={`${providers[provider]?.icon ?? ''} size-5`}></div>
+              <p>{providers[provider]?.label ?? provider}</p>
+              {#if auth.lastUsedProvider === provider}
+                <span class='text-xs text-emerald-200 px-2 py-0.5 rounded bg-emerald-900/50'>Last used</span>
+              {/if}
             </button>
           {/each}
         </div>

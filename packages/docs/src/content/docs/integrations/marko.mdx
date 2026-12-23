@@ -3,119 +3,88 @@ title: Marko
 description: How to integrate gau with Marko 6 and Marko Run.
 ---
 
-import { Steps } from '@astrojs/starlight/components'
-import FileTree from 'starlight-plugin-icons/components/FileTree.astro'
-import Aside from 'starlight-plugin-icons/components/Aside.astro'
+import { Steps, FileTree, Aside } from '@/components'
 
-This guide shows how to integrate `gau` with Marko 6 and Marko Run, using GitHub as an example.
+This guide adds gau to a Marko 6 app that uses Marko Run, using GitHub as the example provider. It assumes you have a `createAuth` setup from [Getting started](/guides/getting-started/). For a persistent database, see [Drizzle](/adapters/drizzle/). Options and client APIs shared by all integrations are described in [Framework integrations](/integrations/).
 
 <br />
 
 <Steps>
-1. ##### Follow the Basic Setup
+1. ##### Create the auth file
 
-    Complete the [Getting Started](/guides/getting-started) guide.
-
-    Create your auth instance in `src/server/auth.ts`. For a persistent database, follow the [Drizzle](/adapters/drizzle) guide.
-
-    For GitHub, set the callback URL to `http://localhost:3000/api/auth/callback/github` during development.
-
-2. ##### Set up the API Route
-
-    Export the Marko Run helpers alongside your auth instance:
+    Put your `createAuth` call in `src/server/auth.ts` and wrap it with `MarkoRunAuth`:
 
     ```ts title="src/server/auth.ts"
+    import process from 'node:process'
+    import { createAuth } from '@rttnd/gau'
+    import { MemoryAdapter } from '@rttnd/gau/adapters/memory'
     import { MarkoRunAuth } from '@rttnd/gau/marko-run'
+    import { GitHub } from '@rttnd/gau/oauth'
 
-    // After creating your auth instance:
+    export const auth = createAuth({
+      adapter: MemoryAdapter(),
+      providers: [
+        GitHub({
+          clientId: process.env.AUTH_GITHUB_ID!,
+          clientSecret: process.env.AUTH_GITHUB_SECRET!,
+        }),
+      ],
+      jwt: { secret: process.env.AUTH_SECRET! },
+    })
+
     export const gau = MarkoRunAuth(auth)
     ```
 
-    Create a catch-all route for the auth endpoints.
+    For GitHub, set the callback URL to `http://localhost:3000/api/auth/callback/github` during development.
+
+2. ##### Mount the auth routes
 
     ```ts title="src/routes/api/auth/$$gau/+handler.ts"
     import { gau } from '../../../../server/auth'
 
-    export const GET = Run.GET((ctx) => gau.handle(ctx.request))
-    export const POST = Run.POST((ctx) => gau.handle(ctx.request))
-    export const OPTIONS = Run.OPTIONS((ctx) => gau.handle(ctx.request))
+    export const GET = Run.GET(gau.GET)
+    export const POST = Run.POST(gau.POST)
+    export const OPTIONS = Run.OPTIONS(gau.OPTIONS)
     ```
 
-3. ##### Add Middleware
-
-    Add middleware to refresh the session cookie when needed.
+3. ##### Add the middleware
 
     ```ts title="src/routes/+middleware.ts"
     import { gau } from '../server/auth'
 
-    export default Run.ALL((ctx, next) => gau.refresh(ctx.request, () => next()))
+    export default Run.ALL(gau.middleware)
     ```
 
-4. ##### Load the Session
+4. ##### Read the session on the server
 
-    Pass the session from your page handler:
+    Read the session in the page's handler and pass it to the page with `next()`:
 
     ```ts title="src/routes/+handler.ts"
     import { gau } from '../server/auth'
 
-    export const GET = Run.GET((ctx, next) => next({ session: gau.getSession(ctx.request) }))
+    export const GET = Run.GET(async (ctx, next) => next({ session: await gau.getSession(ctx.request) }))
     ```
 
-    Use `<await>` to read the session in your page. Use a link to sign in and a form to sign out:
+    A link starts sign-in and a form signs out:
 
     ```marko title="src/routes/+page.marko"
-    <await|session|=$global.data.session>
-      <if=session.user>
-        <p>Welcome, ${session.user.name}!</p>
-        <form method="post" action="/api/auth/signout?redirectTo=/">
-          <button>Sign out</button>
-        </form>
-      </if>
-      <else>
-        <a href="/api/auth/github?redirectTo=/account">Sign in with GitHub</a>
-      </else>
-    </await>
+    <const/session=$global.data.session>
+    <if=session.user>
+      <p>Welcome, ${session.user.name}!</p>
+      <form method="post" action="/api/auth/signout?redirectTo=/">
+        <button>Sign out</button>
+      </form>
+    </if>
+    <else>
+      <a href="/api/auth/github?redirectTo=/account">Sign in with GitHub</a>
+    </else>
     ```
 
-    `getSession(request)` returns data that can be sent to the browser. Use `getServerSession(request)` only when you need account tokens on the server.
+    `gau.getSession(request)` returns the client-safe session. Use `gau.getServerSession(request)` only in server code that needs account tokens, and never pass it to `next()`.
 
-    <Aside type="note">
-      The sign-out form redirects to a fresh page. Its `redirectTo` must stay on the same origin.
-    </Aside>
+5. ##### Protect a page
 
-5. ##### Set up the Client
-
-    Add the client tag when you need reactive session data. This is optional for server-rendered pages.
-
-    ```marko title="src/routes/+page.marko"
-    import GauAuth from "@rttnd/gau/client/marko/Auth.marko";
-
-    <await|session|=$global.data.session>
-      <GauAuth/auth session=session/>
-      <p>${auth.session.user?.name}</p>
-      <button onClick() { auth.refresh(); } disabled=auth.isLoading>
-        Refresh session
-      </button>
-    </await>
-    ```
-
-    Pass the returned `auth` value to components that need it. No context provider is required.
-
-    The tag starts with the supplied session and accepts later session updates. Without a session, it loads one in the browser.
-
-    <Aside type="note" title="Different origins">
-      If your frontend and backend use different origins, set `baseUrl` to the full URL of the auth API.
-
-      ```marko
-      <GauAuth/auth baseUrl="https://api.example.com/api/auth"/>
-      ```
-    </Aside>
-
-    After signing out through JavaScript, navigate to a fresh page to update content rendered by the server. Use normal browser navigation for auth changes; Marko's persisted pages are still under development.
-
-6. ##### Protect a Page
-
-    Check the session before rendering the page or loading private data.
+    Check the session in the page's handler before rendering:
 
     ```ts title="src/routes/account/+handler.ts"
     import { gau } from '../../server/auth'
@@ -129,29 +98,65 @@ This guide shows how to integrate `gau` with Marko 6 and Marko Run, using GitHub
     })
     ```
 
-7. ##### File Structure
+    Check the session in every handler that returns private data too. See [Protected routes](/guides/protected-routes/).
 
-    <FileTree>
-      - src
-        - server
-          - auth.ts
-        - routes
-          - api
-            - auth
-              - $$gau
-                - +handler.ts
-          - account
-            - +handler.ts
-          - +handler.ts
-          - +middleware.ts
-          - +page.marko
-      - package.json
-      - vite.config.ts
-    </FileTree>
+6. ##### Sign in and out
 
-8. ##### Next Steps
+    Links and forms, as in step 4, need no client code. When a page needs reactive session state, add the `Auth` tag and pass it the session from the handler:
 
-    - See the [Marko example](https://github.com/Rettend/gau/tree/main/packages/example-marko-run) for a complete app.
-    - Explore other [OAuth Providers](/providers).
-    - Learn about [Protected Routes](/guides/protected-routes).
+    ```marko title="src/routes/account/+page.marko"
+    import GauAuth from "@rttnd/gau/client/marko/Auth.marko";
+
+    <GauAuth/auth session=$global.data.session/>
+    <p>${auth.session.user?.name}</p>
+    <button onClick() { auth.refresh(); } disabled=auth.isLoading>
+      Refresh session
+    </button>
+    <button onClick() { auth.signOut(); }>Sign out</button>
+    ```
+
+    The tag returns the same API as `useAuth()` in other frameworks, with `session`, `isLoading` and `sessionError` as plain values. There is no context provider, so pass `auth` to the child tags that need it. Its type is `MarkoAuthValue` from `@rttnd/gau/client/marko`.
+
+    The tag takes the shared [provider options](/integrations/#provider-options), including `strategy` and `tokenStore`. Pass `onSessionError` to handle a session error or the `null` value when it clears. Its functions work only after the tag has mounted in the browser, and throw a `GauClientError` before that.
+
+    Pass `plugins` and `tokenStore` as functions that return the plugins or the store, because Marko can't send those objects from the server to the browser. Plugin functions are on `auth`, and plugin state is in `auth.pluginState` once the tag has mounted. To type them, cast the value with your `Auth` type:
+
+    ```marko
+    <GauAuth/gauAuth
+      session=$global.data.session
+      plugins() { return { lastUsedProvider: lastUsedProviderClient() }; }
+    />
+    <const/auth=(gauAuth as MarkoAuthValue<Auth>)>
+    ```
+
+    After signing out from JavaScript, navigate to a fresh page so content rendered on the server updates too.
+
+    See [Framework integrations](/integrations/#client) for the client API.
+
+    <Aside type="note" title="Auth server on another origin">
+      Set `baseUrl` to the full URL of the auth routes, such as `<GauAuth/auth baseUrl="https://api.example.com/api/auth" strategy="token"/>`, and add your app's origin to [`trustedOrigins`](/guides/configuration/#trustedorigins) on the auth server. If the two origins can share cookies, see [Cookie mode and token mode](/integrations/#cookie-mode-and-token-mode).
+    </Aside>
+
 </Steps>
+
+## File structure
+
+<FileTree>
+  - src
+    - server
+      - auth.ts
+    - routes
+      - api
+        - auth
+          - $$gau
+            - +handler.ts
+      - account
+        - +handler.ts
+        - +page.marko
+      - +handler.ts
+      - +middleware.ts
+      - +page.marko
+  - vite.config.ts
+</FileTree>
+
+See the [Marko example](https://github.com/Rettend/gau/tree/main/packages/example-marko-run) for a complete app.

@@ -1,56 +1,66 @@
 ---
-title: Refresh Tokens
-description: Understanding provider refresh tokens and session duration in gau.
+title: Refresh tokens
+description: Get provider access tokens on the server, and keep gau sessions alive.
 ---
 
-import { Steps, Tabs, TabItem } from '@astrojs/starlight/components'
-import Aside from 'starlight-plugin-icons/components/Aside.astro'
+This page covers two separate things: provider tokens, which let your server call a provider's API for a user, and gau sessions, which keep the user signed in to your app.
 
-This guide covers two distinct concepts: **provider refresh tokens** (for calling external APIs) and **session refresh tokens** (for extending user sessions).
+## Provider tokens
 
-## Provider Refresh Tokens
+When someone signs in with or links an OAuth or OIDC provider, gau stores the provider's tokens on the account through your adapter: `accessToken`, `refreshToken`, `expiresAt`, `tokenType`, `scope` and `idToken`, as far as the provider returns them. Later sign-ins and links with the same account update the fields the provider returns and keep the others, except that a new access token without an expiry clears `expiresAt`. Identity-only providers clear stored credentials.
 
-`gau` uses its own JWT for sessions and does not require OAuth refresh tokens to keep a user signed in. However, when you need to call a provider API (Google, Microsoft), `gau` can store provider access/refresh tokens and automatically refresh/rotate them for you.
+Some providers don't issue refresh tokens, GitHub for example, and some issue one only when you request a scope such as `offline_access`. When there is no refresh token, the `refreshToken` column stays `null`. gau stores no tokens for OpenID 2.0 providers such as Steam, and the built-in ChatGPT provider stores none either.
 
-### What are provider refresh tokens?
+### Get an access token
 
-Provider refresh tokens let your app get new access tokens without asking the user to sign in again. When you want to call a provider's API (like querying Google Calendar or fetching Microsoft emails), you need an access token, but those expire quickly. The refresh token lets you get a fresh one behind the scenes.
+Call `auth.getAccessToken` on the server to get a usable access token for a user's linked provider:
 
-<Aside type="note">
-  Some providers (e.g., GitHub) often do not issue refresh tokens. In this case, the `refreshToken` column will remain `null`.
-</Aside>
+```ts title="src/lib/server/calendar.ts"
+import { auth } from '$lib/server/auth'
 
-### How gau stores tokens
+export async function listEvents(userId: string) {
+  const result = await auth.getAccessToken(userId, 'google')
+  if (!result)
+    throw new Error('Connect Google again to load your calendar.')
 
-During the OAuth callback, `gau` saves provider tokens into the `accounts` table via your adapter:
-
-- `accessToken`, `refreshToken`, `expiresAt`, `tokenType`, `scope`, `idToken` (when available)
-- On subsequent sign-ins, these values are updated for already-linked accounts.
-
-### Automatic Refresh & Rotation
-
-`gau` exposes a server-side helper to retrieve a valid provider access token, refreshing and rotating as needed:
-
-```ts title="server/usage.ts"
-const result = await auth.getAccessToken(userId, 'google')
-if (!result)
-  throw new Error('No access token available')
-
-const { accessToken } = result
-// Use accessToken to call Google APIs...
+  const response = await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
+    headers: { Authorization: `Bearer ${result.accessToken}` },
+  })
+  return response.json()
+}
 ```
 
-Behavior:
-- If the stored access token is still valid, it's returned as-is.
-- If it's expired and a `refreshToken` exists (and the provider supports it), `gau` calls the provider's token endpoint.
-- If a new refresh token is returned, `gau` rotates it and persists the change via your adapter.
+It returns `{ accessToken, expiresAt }`, where `expiresAt` is in epoch seconds or `null`:
 
-## Session Refresh Tokens
+- If the stored access token is valid for more than another 60 seconds, gau returns it. A token without `expiresAt` counts as valid.
+- If it expires within 60 seconds or has expired, gau attempts a refresh when the provider supports it and the account has a refresh token.
+- gau saves the new credentials, including any replacement refresh token, only if the stored credentials and owner still match. After success or failure, gau reads the account again. It returns the current stored token only if the same account is still linked and the token hasn't expired.
 
-`gau` does not implement classic **refresh token pairs**. Sessions are managed using expiring JWTs, and not stored in the database.
+Concurrent calls on the same `auth` instance share one refresh for the same account and credentials. Separate instances can refresh at the same time. If the provider accepts each refresh token only once, one of those calls can return `null`, and the next call returns the saved token.
 
-You can optionally do **sliding expiration** by refreshing the session JWT as the user keeps using the app. See the [Middleware](/guides/middleware) guide, or the [`refreshSession`](/guides/advanced#the-refreshsession-method) method.
+It returns `null` when the user has no usable token:
 
-**For longer sessions**, just increase [`jwt.ttl`](/guides/configuration#jwtttl) in your config. The default is 7 days; you can safely set it to 30 days or more for most apps.
+- The provider isn't configured, or is the email or an OpenID 2.0 provider.
+- The user has no account or multiple accounts for the provider, the account changed during refresh, or there's no access token.
+- The token has expired and the provider or adapter can't refresh it, or there's no refresh token.
+- The refresh request fails and the stored token has expired.
 
-**Refresh token pairs** do have benefits: logout all devices, replay protection, instant revocation. If this is important to you, [open an issue](https://github.com/Rettend/gau/issues).
+Google, Microsoft, Discord, `OIDC` and `OAuth2` can refresh tokens.
+
+### Several configurations of one provider
+
+A provider configured twice under different IDs stores a separate account for each ID. Pass the ID the account was linked with, so gau refreshes it with that configuration's scopes and tenant:
+
+```ts
+const result = await auth.getAccessToken(userId, 'xbox')
+```
+
+See [One provider with several configurations](/guides/configuration/#one-provider-with-several-configurations).
+
+## Sessions
+
+gau sessions are signed tokens. They aren't refresh token pairs and aren't stored in the database. A session lasts for [`session.ttl`](/guides/configuration/#sessionttl), seven days by default. For longer sessions, raise `session.ttl`.
+
+To keep active users signed in, the framework middleware refreshes a session once half of its lifetime has passed. See [Middleware](/guides/middleware/), or call [`auth.refreshSession`](/advanced/#the-refreshsession-method) yourself.
+
+To end a user's sessions on every device, see [Revoking sessions](/guides/session-management/#revoking-sessions).

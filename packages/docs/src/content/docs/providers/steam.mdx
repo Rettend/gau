@@ -1,0 +1,65 @@
+---
+title: Steam
+description: How to set up Steam as an OpenID provider with gau.
+---
+
+Steam signs users in with OpenID 2.0. You don't register an app or a callback URL with Steam, and there is no client ID or secret. Steam's guide: [Steam OpenID](https://partner.steamgames.com/doc/features/auth#website).
+
+## Before you start
+
+To load each player's display name and avatar, get a [Steam Web API key](https://steamcommunity.com/dev/apikey). Without it, gau uses the SteamID as the user's name and leaves the avatar empty.
+
+## Callback URL
+
+Steam returns the user to:
+
+```txt
+https://example.com/api/auth/callback/steam
+```
+
+gau builds this from your app's public origin (your `baseURL`, or the request's origin when `baseURL` isn't set) and `basePath` (`/api/auth` by default). It must be an HTTP or HTTPS URL. Steam can't return to a custom app scheme, so [Tauri](/runtimes/tauri/) apps keep this callback on the server, and gau sends the user back to the app afterwards.
+
+## Configure
+
+```txt title=".env"
+STEAM_API_KEY=
+```
+
+```ts title="auth.ts"
+import process from 'node:process'
+import { createAuth } from '@rttnd/gau'
+import { DrizzleAdapter } from '@rttnd/gau/adapters/drizzle'
+import { Steam } from '@rttnd/gau/oauth'
+import { db } from './db'
+import { Accounts, Users, Verification } from './schema'
+
+export const auth = createAuth({
+  adapter: DrizzleAdapter(db, { users: Users, accounts: Accounts, verification: Verification }),
+  jwt: { secret: process.env.AUTH_SECRET! },
+  providers: [
+    Steam({
+      apiKey: process.env.STEAM_API_KEY || undefined,
+    }),
+  ],
+})
+```
+
+## Options
+
+- `id`: the provider ID, used in routes, clients and stored accounts. The default is `'steam'`.
+- `apiKey`: your Steam Web API key. Keep it on the server. An empty string is a configuration error, which is why the example passes `undefined` when the variable is empty. If gau can't load the player's profile, the sign-in still succeeds and the SteamID is used as the name.
+- `redirectUri`: the full callback URL, for when your public callback URL differs from the one gau builds. It can't contain a fragment, credentials, or `state` or `openid.*` query parameters.
+- `realm`: the site Steam shows the user. It defaults to the callback's origin. A custom `realm` must have the same origin as the callback and its path must contain the callback path.
+- `linkOnly`: set to `true` to allow Steam only for [linking](/guides/account-linking/) to a signed-in user, not for sign-in.
+
+```ts
+Steam({
+  redirectUri: 'https://example.com/api/auth/callback/steam',
+})
+```
+
+## Account data
+
+- The account ID is the user's 64-bit SteamID, stored as a string. Keep it as a string; converting it to a JavaScript number loses precision.
+- Steam doesn't share an email address, so Steam sign-ins never link to existing users by email. A user who already has an account signs in to it and links Steam there.
+- Steam doesn't issue access or refresh tokens. `auth.getAccessToken(userId, 'steam')` always returns `null`.
