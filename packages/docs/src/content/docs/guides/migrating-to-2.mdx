@@ -242,6 +242,7 @@ You can also switch to `HS256` with a new secret from `bunx gau secret`. It must
 | `impersonation` | [`impersonation()` plugin](#roles-and-impersonation) |
 | `profiles` | [A second provider with its own `id`](#profiles) |
 | A changed `adapter.createUser` that sets user IDs | [`generateUserId`](/guides/configuration/#generateuserid) |
+| A changed `adapter.createUser` that refuses new users | [`onBeforeSignIn`](/guides/hooks/#onbeforesignin), returning `{ allow: false }` when `action` is `'create'`. Signing in no longer calls `createUser` |
 | `/auth/error` as the default error page in SvelteKit and SolidStart | `errorRedirect: '/auth/error'` |
 
 `development` is on in a development build, such as a Vite dev server. On a plain Bun or Node server it is on only with `NODE_ENV=development`.
