@@ -254,7 +254,7 @@
     },
     "packages/gau": {
       "name": "@rttnd/gau",
-      "version": "2.0.0",
+      "version": "2.0.1",
       "bin": {
         "gau": "dist/src/cli/index.js",
       },
