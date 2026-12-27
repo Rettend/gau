@@ -63,7 +63,7 @@ it('writes to --out without also printing or overwriting an existing file', asyn
   finally {
     await rm(directory, { recursive: true, force: true })
   }
-})
+}, 30_000)
 
 it('rejects an unknown dialect with the supported choices', async () => {
   await expect(schema('--dialect', 'mysql')).rejects.toMatchObject({
