@@ -20,6 +20,7 @@ const baseStyles = `
     background-color: #18181b;
     border: 1px solid #27272a;
     border-radius: 0.75rem;
+    position: relative;
     padding: 2rem;
     max-width: 320px;
   }
@@ -42,11 +43,22 @@ const baseStyles = `
     display: inline-block;
     margin: 0.25rem 0 -0.75rem;
     padding: 0.75rem;
-    color: #3b82f6;
-    text-decoration: none;
+    color: #d4d4d8;
+    text-underline-offset: 0.2em;
   }
   a:hover {
-    text-decoration: underline;
+    color: #fafafa;
+  }
+  .continue {
+    position: absolute;
+    top: 100%;
+    left: 0;
+    right: 0;
+    margin: 0;
+    animation: gau-show 1ms 2s backwards;
+  }
+  @keyframes gau-show {
+    from { visibility: hidden; }
   }
 `
 
@@ -74,7 +86,7 @@ function page({ title, body, style = '', navigation }: PageOptions): string {
   <main class="card">${body}${
     navigation
       ? `
-    <a href="${url}">Continue</a>`
+    <a href="${url}" class="continue">Continue</a>`
       : ''
   }</main>
 </body>
