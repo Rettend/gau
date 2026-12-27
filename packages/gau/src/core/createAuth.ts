@@ -495,7 +495,7 @@ export function createAuth<const TProviders extends AuthProvider[], const TPlugi
     if (!user) throw new GauError(ErrorCodes.USER_NOT_FOUND)
     const issued = await issueForVersion(userId, user.sessionVersion, data, ttl)
     const epoch = new Cookies(new Map(), cookiePolicy(auth))
-    setSessionEpoch(auth, epoch)
+    setSessionEpoch(auth, epoch, issued)
     return { ...issued, cookies: [issued.cookie, ...epoch.toArray()] }
   }
 
@@ -540,8 +540,9 @@ export function createAuth<const TProviders extends AuthProvider[], const TPlugi
     const lifetime = exp === undefined ? 0 : exp - iat
     const ttl = options.ttl ?? lifetime
     const { threshold } = options
-    // A 1.x session is always due for replacement.
-    if (!isV1Token(token) && threshold != null && ((exp === undefined && options.ttl == null)
+    // A 1.x session is always due, and so is one that isn't in the session cookie.
+    const due = isV1Token(token) || (requestCookies && requestCookies.get(cookieName(auth, 'session')) !== token)
+    if (!due && threshold != null && ((exp === undefined && options.ttl == null)
       || (threshold > 0 && threshold < 1 && Math.floor(Date.now() / 1000) - iat < (lifetime || ttl) * threshold)))
       return null
 

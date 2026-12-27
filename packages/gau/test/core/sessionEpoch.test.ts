@@ -27,8 +27,10 @@ function setup() {
     }
   }
 
+  const cookieHeader = () => [...jar].map(([name, value]) => `${name}=${value}`).join('; ')
+
   async function send(path: string, body?: unknown, init: RequestInit = { method: 'POST' }) {
-    const Cookie = [...jar].map(([name, value]) => `${name}=${value}`).join('; ')
+    const Cookie = cookieHeader()
     const response = await handler(
       new Request(`${ORIGIN}/api/auth/${path}`, {
         ...init,
@@ -54,7 +56,7 @@ function setup() {
     store((await get(`callback/mock?code=code&state=${state}`)).headers.getSetCookie())
   }
 
-  return { auth, jar, store, send, get, currentUser, signIn }
+  return { auth, jar, store, cookieHeader, send, get, currentUser, signIn }
 }
 
 describe('a refresh that arrives after the session changed', () => {
@@ -95,7 +97,7 @@ describe('a refresh that arrives after the session changed', () => {
       else expect(changed).not.toBe(first)
 
       browser.store(delayed)
-      expect(await browser.currentUser()).toBe(change === 'no session change' ? first : null)
+      expect(await browser.currentUser()).toBe(changed)
 
       await browser.signIn('third')
       const third = await browser.currentUser()
@@ -104,6 +106,62 @@ describe('a refresh that arrives after the session changed', () => {
       expect(await browser.currentUser()).toBe(third)
     },
   )
+
+  it('puts the new session back in the session cookie, whatever the threshold is', async () => {
+    const browser = setup()
+    await browser.signIn('first')
+    const delayed = (await browser.get('session')).headers.getSetCookie()
+    await browser.signIn('second')
+    const second = await browser.currentUser()
+    browser.store(delayed)
+
+    const patient = createAuth({
+      adapter: browser.auth.adapter,
+      providers: [mockProvider],
+      jwt: { secret: 'a'.repeat(32) },
+    })
+    const restored = await createHandler(patient)(
+      new Request(`${ORIGIN}/api/auth/session`, { headers: { Cookie: browser.cookieHeader() } }),
+    )
+    browser.store(restored.headers.getSetCookie())
+    browser.jar.delete('__Host-gau-session-backup')
+    expect(second).not.toBeNull()
+    expect(await browser.currentUser()).toBe(second)
+  })
+
+  it('keeps the copy of a new session for ten minutes at most, and drops it at sign-out', async () => {
+    const { auth, signIn, send, jar } = setup()
+    const user = await auth.adapter.createUser({})
+    const copy = (cookies: string[]) => cookies.find((cookie) => cookie.startsWith('__Host-gau-session-backup='))
+    expect(copy((await auth.issueSession(user.id)).cookies)).toMatch(/Max-Age=600;.*HttpOnly/)
+    expect(copy((await auth.issueSession(user.id, { ttl: 60 })).cookies)).toContain('Max-Age=60;')
+    await signIn('first')
+    expect(jar.has('__Host-gau-session-backup')).toBe(true)
+    expect(copy((await send('signout')).headers.getSetCookie())).toContain('Max-Age=0')
+  })
+
+  it('stays signed out when only the copy was left to sign out of', async () => {
+    const browser = setup()
+    await browser.signIn('first')
+    const delayed = (await browser.get('session')).headers.getSetCookie()
+    await browser.signIn('second')
+    browser.jar.delete('__Host-gau-session')
+    browser.store((await browser.send('signout')).headers.getSetCookie())
+    browser.store(delayed)
+    expect(await browser.currentUser()).toBeNull()
+  })
+
+  it('ignores a copy from before the last change of session', async () => {
+    const browser = setup()
+    await browser.signIn('first')
+    const delayed = (await browser.get('session')).headers.getSetCookie()
+    await browser.signIn('second')
+    const copy = browser.jar.get('__Host-gau-session-backup')!
+    browser.store((await browser.send('signout')).headers.getSetCookie())
+    browser.jar.set('__Host-gau-session-backup', copy)
+    browser.store(delayed)
+    expect(await browser.currentUser()).toBeNull()
+  })
 
   it('restores an administrator whose session was refreshed before impersonating', async () => {
     const browser = setup()
@@ -124,13 +182,18 @@ describe('a refresh that arrives after the session changed', () => {
     const target = await auth.adapter.createUser({})
     const names = (cookies: string[]) => cookies.map((cookie) => cookie.split('=', 1)[0])
     const issued = await auth.issueSession(admin.id)
-    expect(names(issued.cookies)).toEqual(['__Host-gau-session', '__Host-gau-session-epoch'])
+    expect(names(issued.cookies)).toEqual([
+      '__Host-gau-session',
+      '__Host-gau-session-epoch',
+      '__Host-gau-session-backup',
+    ])
     expect(issued.cookies[0]).toBe(issued.cookie)
     const started = await auth.startImpersonation(admin.id, target.id)
     expect(names(started.cookies)).toEqual([
       '__Host-gau-session',
       '__Host-gau-session-stash',
       '__Host-gau-session-epoch',
+      '__Host-gau-session-backup',
     ])
     const Cookie = started.cookies.map((cookie) => cookie.split(';', 1)[0]).join('; ')
     const ended = await auth.endImpersonation(new Request(ORIGIN, { headers: { Cookie } }))
@@ -138,6 +201,7 @@ describe('a refresh that arrives after the session changed', () => {
       '__Host-gau-session',
       '__Host-gau-session-stash',
       '__Host-gau-session-epoch',
+      '__Host-gau-session-backup',
     ])
     const refreshed = await auth.refreshSession(new Request(ORIGIN, { headers: { Cookie } }))
     expect(refreshed!.cookies).toEqual([refreshed!.cookie])

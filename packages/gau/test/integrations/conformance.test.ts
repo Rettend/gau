@@ -209,6 +209,7 @@ describe.each(Object.entries<Factory>(integrations))('%s integration', (_name, f
     expect(cookies).toEqual([
       expect.stringContaining(`${SESSION_COOKIE_NAME}=; Max-Age=0`),
       expect.stringContaining(`${cookieName(auth, 'session-epoch')}=`),
+      expect.stringContaining(`${cookieName(auth, 'session-backup')}=; Max-Age=0`),
       clearedOAuthCookie,
     ])
     expect(response.headers.has(REFRESHED_TOKEN_HEADER)).toBe(false)

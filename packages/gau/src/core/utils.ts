@@ -32,7 +32,10 @@ export function getSessionTokenFromRequest(
     if (epoch !== undefined) {
       try {
         const { refreshEpoch } = decodeJwt(cookieToken)
-        if (refreshEpoch !== undefined && refreshEpoch !== epoch) return {}
+        if (refreshEpoch !== undefined && refreshEpoch !== epoch) {
+          const backup = cookies.get(auth ? cookieName(auth, 'session-backup') : '__Host-gau-session-backup')
+          return backup?.startsWith(`${epoch}.`) ? { token: backup.slice(epoch.length + 1), source: 'cookie' } : {}
+        }
       } catch {
         // Malformed cookies still go through normal validation and clearing.
       }

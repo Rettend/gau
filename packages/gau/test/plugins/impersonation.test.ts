@@ -889,7 +889,7 @@ describe('impersonation', () => {
         }),
       )
       expect(response.status).toBe(200)
-      expect(response.headers.getSetCookie()).toHaveLength(3)
+      expect(response.headers.getSetCookie()).toHaveLength(4)
     })
   })
 

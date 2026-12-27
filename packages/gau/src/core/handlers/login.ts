@@ -42,7 +42,8 @@ export async function handleSignOut(request: Request, auth: Auth): Promise<Respo
   cookies.delete(sessionName)
   const hasV1Cookie = auth.session.acceptV1 && requestCookies.has(V1_SESSION_COOKIE_NAME)
   if (hasV1Cookie && sessionName !== V1_SESSION_COOKIE_NAME) cookies.delete(V1_SESSION_COOKIE_NAME)
-  if (hasV1Cookie || requestCookies.has(sessionName)) setSessionEpoch(auth, cookies)
+  if (hasV1Cookie || requestCookies.has(sessionName) || requestCookies.has(cookieName(auth, 'session-backup')))
+    setSessionEpoch(auth, cookies)
   clearOAuthTransactions(auth, cookies, requestCookies)
   try {
     await auth.hooks.onSignOut?.({ request, auth, cookies, getServerSession })

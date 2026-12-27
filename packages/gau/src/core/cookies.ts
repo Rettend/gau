@@ -90,7 +90,7 @@ export const V1_SESSION_COOKIE_NAME = '__gau-session-token'
 /** Resolve the cookie name for the effective auth configuration. */
 export function cookieName(
   auth: CookieConfig,
-  kind: 'session' | 'session-stash' | 'session-epoch' | `oauth-transaction-${string}` | `email-${string}`,
+  kind: 'session' | 'session-stash' | 'session-epoch' | 'session-backup' | `oauth-transaction-${string}` | `email-${string}`,
 ): string {
   const { secure, domain, path } = cookiePolicy(auth)
   if (!auth.development && secure && !domain && path === '/')
@@ -102,20 +102,32 @@ export function cookieName(
 
 export const CSRF_MAX_AGE = 60 * 10 // 10 minutes
 
+/** Longer than a request from before the change of session can take. */
+const SESSION_BACKUP_MAX_AGE = 60 * 10
+
 /** Marks a change of session, so a refresh of the previous session that arrives late is ignored. */
-export function setSessionEpoch(auth: CookieConfig, cookies: Cookies): void {
-  cookies.set(cookieName(auth, 'session-epoch'), crypto.randomUUID(), {
-    ...cookiePolicy(auth, 'private'),
-    maxAge: 400 * 86400,
-  })
+export function setSessionEpoch(
+  auth: CookieConfig,
+  cookies: Cookies,
+  session?: { token: string; maxAge: number },
+): void {
+  const options = cookiePolicy(auth, 'private')
+  const epoch = crypto.randomUUID()
+  cookies.set(cookieName(auth, 'session-epoch'), epoch, { ...options, maxAge: 400 * 86400 })
+  // The late refresh still overwrites the session cookie, so keep a copy to restore the new session from.
+  const backup = cookieName(auth, 'session-backup')
+  if (session) {
+    const maxAge = Math.min(session.maxAge, SESSION_BACKUP_MAX_AGE)
+    cookies.set(backup, `${epoch}.${session.token}`, { ...options, maxAge })
+  } else cookies.delete(backup, options)
 }
 
 /** Signs this browser in. */
 export function setSessionCookies(
   auth: CookieConfig,
   cookies: Cookies,
-  { token, maxAge }: { token: string; maxAge: number },
+  session: { token: string; maxAge: number },
 ): void {
-  cookies.set(cookieName(auth, 'session'), token, { maxAge })
-  setSessionEpoch(auth, cookies)
+  cookies.set(cookieName(auth, 'session'), session.token, { maxAge: session.maxAge })
+  setSessionEpoch(auth, cookies, session)
 }

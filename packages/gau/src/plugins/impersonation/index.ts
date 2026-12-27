@@ -91,14 +91,14 @@ function setStartCookies(auth: Auth, cookies: Cookies, session: { token: string;
   const { token, maxAge, stash } = session
   cookies.set(cookieName(auth, 'session'), token, { maxAge })
   cookies.set(cookieName(auth, 'session-stash'), stash, { ...cookiePolicy(auth, 'private'), maxAge })
-  setSessionEpoch(auth, cookies)
+  setSessionEpoch(auth, cookies, session)
 }
 
 function setEndCookies(auth: Auth, cookies: Cookies, session: { token: string; maxAge: number }) {
   const policy = cookiePolicy(auth, 'private')
   cookies.set(cookieName(auth, 'session'), session.token, { ...policy, maxAge: session.maxAge })
   cookies.delete(cookieName(auth, 'session-stash'), policy)
-  setSessionEpoch(auth, cookies)
+  setSessionEpoch(auth, cookies, session)
 }
 
 function requireCookieSession(request: Request, auth: Auth) {

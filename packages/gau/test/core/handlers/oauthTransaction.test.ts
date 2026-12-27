@@ -291,7 +291,7 @@ it('honors the explicit cookie policy at OAuth start, callback and session issua
     headers: { Cookie: readOAuthCookie(response) },
   }))
   expect(callback.status).toBe(302)
-  expect(callback.headers.getSetCookie()).toHaveLength(3)
+  expect(callback.headers.getSetCookie()).toHaveLength(4)
   for (const cookie of callback.headers.getSetCookie())
     expect(cookie).toMatch(/Secure; SameSite=None/)
   const user = await auth.adapter.getUserByAccount('mock', 'provider-user-id')
