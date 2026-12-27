@@ -16,6 +16,7 @@ import {
   DEFAULT_COOKIE_SERIALIZE_OPTIONS,
   parseCookies,
   setSessionEpoch,
+  V1_SESSION_COOKIE_NAME,
 } from './cookies'
 import { ErrorCodes, GauConfigError, GauError } from './errors'
 import { RESERVED_AUTH_SEGMENTS } from './handler'
@@ -23,7 +24,7 @@ import { prepareJWT } from './jwt'
 import { resolveTrustedOrigins } from './origins'
 import { composeHooks, pluginUserFields, verifyPluginSession } from './plugins'
 import { parseBaseURL } from './publicURL'
-import { getSessionTokenFromRequest } from './utils'
+import { getSessionTokenFromRequest, isV1Token } from './utils'
 import { isEmailProvider } from './providers'
 
 type ProviderId<P> = P extends { id: infer T extends string } ? T : never
@@ -67,6 +68,11 @@ export interface CreateAuthOptions<TProviders extends AuthProvider[], TPlugins e
      * session's lifetime. `false` turns refresh off.
      */
     refresh?: false | RefreshSessionOptions
+    /**
+     * Accept unexpired gau 1.x sessions, and replace them when they are refreshed. Needs the `jwt.secret` and algorithm
+     * that signed them. Defaults to false.
+     */
+    acceptV1?: boolean
   }
   /** Configuration for JWT signing and verification. */
   jwt?: {
@@ -196,6 +202,7 @@ type CoreAuth<TProviders extends AuthProvider[], TPlugins extends readonly AnyPl
     readonly ttl: number
     readonly strategy: 'auto' | 'cookie' | 'token'
     readonly refresh: false | Readonly<RefreshSessionOptions & { threshold: number }>
+    readonly acceptV1: boolean
   }
   /** Public verification keys, available only with ES256. */
   getJWKS?: () => Promise<JSONWebKeySet>
@@ -340,6 +347,7 @@ export function createAuth<const TProviders extends AuthProvider[], const TPlugi
   if (!['auto', 'cookie', 'token'].includes(sessionStrategy))
     throw new GauConfigError('session.strategy must be auto, cookie or token.')
   const sessionRefresh = resolveSessionRefresh(sessionConfig.refresh)
+  const acceptV1 = sessionConfig.acceptV1 === true
 
   const publicURL = baseURL === undefined ? undefined : parseBaseURL(baseURL)
   for (const provider of providers) {
@@ -445,7 +453,13 @@ export function createAuth<const TProviders extends AuthProvider[], const TPlugi
   }
 
   async function readSessionClaims(token: string): Promise<SessionClaims | null> {
-    const payload = await signing.verify<SessionClaims>(token, claims)
+    let payload = await signing.verify<SessionClaims>(token, claims)
+    if (!payload && acceptV1) {
+      const v1 = await signing.verifyWithoutKid<SessionClaims>(token, claims)
+      // 1.x sessions have no type or session version, and impersonation doesn't carry over.
+      if (v1 && !['typ', 'sessionVersion', 'impersonatedBy'].some((claim) => claim in v1))
+        payload = { ...v1, typ: SESSION_TYPE, sessionVersion: 0 }
+    }
     if (
       payload?.typ !== SESSION_TYPE ||
       typeof payload.sub !== 'string' ||
@@ -503,6 +517,7 @@ export function createAuth<const TProviders extends AuthProvider[], const TPlugi
   ): Promise<RefreshSessionResult | null> {
     let token: string | undefined
     let source: RefreshSessionResult['source']
+    let requestCookies: Map<string, string> | undefined
 
     if (typeof tokenOrRequest === 'string') {
       token = tokenOrRequest
@@ -514,6 +529,7 @@ export function createAuth<const TProviders extends AuthProvider[], const TPlugi
         return null
       token = extracted.token
       source = extracted.source
+      if (source === 'cookie') requestCookies = parseCookies(tokenOrRequest.headers.get('Cookie'))
     }
 
     const payload = await readSessionClaims(token)
@@ -524,7 +540,8 @@ export function createAuth<const TProviders extends AuthProvider[], const TPlugi
     const lifetime = exp === undefined ? 0 : exp - iat
     const ttl = options.ttl ?? lifetime
     const { threshold } = options
-    if (threshold != null && ((exp === undefined && options.ttl == null)
+    // A 1.x session is always due for replacement.
+    if (!isV1Token(token) && threshold != null && ((exp === undefined && options.ttl == null)
       || (threshold > 0 && threshold < 1 && Math.floor(Date.now() / 1000) - iat < (lifetime || ttl) * threshold)))
       return null
 
@@ -534,11 +551,15 @@ export function createAuth<const TProviders extends AuthProvider[], const TPlugi
     const now = Math.floor(Date.now() / 1000)
     if ((exp !== undefined && exp <= now) || pluginExpiry(payload) <= now) return null
 
-    if (source === 'cookie' && typeof tokenOrRequest !== 'string')
-      customClaims.refreshEpoch =
-        parseCookies(tokenOrRequest.headers.get('Cookie')).get(cookieName(auth, 'session-epoch')) ?? ''
+    if (requestCookies)
+      customClaims.refreshEpoch = requestCookies.get(cookieName(auth, 'session-epoch')) ?? ''
     // Use the verified snapshot so a concurrent revocation cannot mint a token at the new version.
     const result = await issueForVersion(sub, user.sessionVersion, customClaims, ttl)
+    if (requestCookies?.get(V1_SESSION_COOKIE_NAME) === token && result.cookieName !== V1_SESSION_COOKIE_NAME) {
+      const expired = new Cookies(new Map(), cookiePolicy(auth))
+      expired.delete(V1_SESSION_COOKIE_NAME)
+      result.cookies.push(...expired.toArray())
+    }
     return { ...result, source }
   }
 
@@ -649,7 +670,7 @@ export function createAuth<const TProviders extends AuthProvider[], const TPlugi
     basePath,
     baseURL: publicURL,
     cookieOptions,
-    session: { ttl: defaultTTL, strategy: sessionStrategy, refresh: sessionRefresh },
+    session: { ttl: defaultTTL, strategy: sessionStrategy, refresh: sessionRefresh, acceptV1 },
     getJWKS: algorithm === 'ES256' && hasSecret ? signing.jwks : undefined,
     hooks: composeHooks([...plugins.map((plugin) => plugin.hooks), hooks]),
     signJWT,

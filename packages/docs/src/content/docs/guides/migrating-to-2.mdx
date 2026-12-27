@@ -8,7 +8,7 @@ import { Aside, Tabs, TabItem } from '@/components'
 This guide takes an app from gau 1.7 to 2.0. The changes that most apps need come first in each section.
 
 <Aside type="caution">
-  Everyone has to sign in again after you deploy 2.0. No 1.x session carries over, whichever algorithm you use and whether or not you keep your secret.
+  Everyone has to sign in again after you deploy 2.0, unless you [keep people signed in](#keep-people-signed-in).
 </Aside>
 
 ## Before you start
@@ -218,6 +218,18 @@ The default algorithm is now `HS256`. In 1.x it was `ES256`, so if you never set
 You can also switch to `HS256` with a new secret from `bunx gau secret`. It must be at least 32 bytes. Don't replace the secret if your app also uses it to encrypt or sign its own data, because that data becomes unreadable.
 
 `bunx gau secret` now prints an HS256 secret. Add `--es256` for an ES256 key.
+
+### Keep people signed in
+
+By default, 2.0 rejects 1.x sessions. To accept the ones that haven't expired, set `session.acceptV1`:
+
+```ts
+session: { acceptV1: true },
+```
+
+The framework middleware and `GET /session` replace a 1.x session with a 2.0 session the first time they see it. If you set [`session.refresh`](/guides/configuration/#sessionrefresh) to `false`, 1.x sessions last until they expire instead. Keep the [secret and algorithm](#secret) that 1.x used, and the same `jwt.iss` and `jwt.aud` if you set them.
+
+With this option on, every unexpired 1.x session stays valid, so leave it off if you want to end all of them. You can remove it once your longest 1.x session lifetime, 7 days by default, has passed since you deployed.
 
 ### Origins and redirects
 
@@ -434,7 +446,7 @@ These changes apply to every client:
 - `signIn` and `linkAccount` open the provider's page and return its URL. If your vanilla client code navigates to the returned URL itself, remove that or pass `{ navigate: false }`.
 - `unlinkAccount` throws a `GauClientError` when it fails, and returns nothing.
 - Replace the `credentials` option with `strategy`. `credentials: 'omit'` becomes `strategy: 'token'`.
-- `getSessionToken`, `storeSessionToken` and `clearSessionToken` need the auth URL, as in `getSessionToken('https://example.com/api/auth')`. Pass the same `baseUrl` as your client. The storage key changed, so don't read it from `localStorage` yourself.
+- `getSessionToken`, `storeSessionToken` and `clearSessionToken` need the auth URL, as in `getSessionToken('https://example.com/api/auth')`. Pass the same `baseUrl` as your client. The storage key changed, so don't read it from `localStorage` yourself. Clients that use the `token` strategy, the default in Tauri, move the token that 1.x stored to the new key.
 - If you use `client.fetch` or Solid server functions on an origin other than the one in `baseUrl`, list it in `fetchOrigins`.
 - In the vanilla client, `fetchSession()` is now `refreshSession()`.
 - To end every session of the user, call `signOut({ everywhere: true })`.
@@ -503,7 +515,7 @@ A 1.x app that someone already installed keeps working with a 2.0 server, with t
 
 | In the installed app | With a 2.0 server |
 | --- | --- |
-| Opening the app | The old session is cleared, and the user has to sign in again |
+| Opening the app | The old session is cleared, and the user has to sign in again. With [`session.acceptV1`](#keep-people-signed-in), they stay signed in at least until the 1.x session expires |
 | Signing in with OAuth | Works if the server allows the app's scheme and origins |
 | Signing in with an email code | Works, but a wrong code shows `[object Object]` as the error |
 | Linking an account | Fails until the user updates the app |

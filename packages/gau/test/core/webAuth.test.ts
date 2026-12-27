@@ -35,6 +35,7 @@ describe('web integrations', () => {
       source: 'cookie',
       token: 'new',
       cookie: 'gau.session=new; Path=/',
+      cookies: ['gau.session=new; Path=/'],
     } as any)
     const web = createWebAuth(auth)
     const stream = new ReadableStream({
@@ -101,6 +102,7 @@ describe('web integrations', () => {
       source: 'cookie',
       token: 'new',
       cookie: 'gau.session=new; Path=/',
+      cookies: ['gau.session=new; Path=/'],
     } as any)
     const web = createWebAuth(auth)
     const redirect = Response.redirect('https://app.test/next', 303)

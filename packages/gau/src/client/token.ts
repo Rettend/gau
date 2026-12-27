@@ -50,6 +50,18 @@ export function clearSessionToken(baseUrl: string, store?: TokenStore) {
   })
 }
 
+/** Moves the token that gau 1.x stored in localStorage to the key for this auth URL. */
+export function moveV1SessionToken(baseUrl: string, store?: TokenStore) {
+  if (!BROWSER) return
+  try {
+    const token = localStorage.getItem(SESSION_TOKEN_KEY)
+    if (!token) return
+    // Removed first, so a failed move can't bring the session back after signing out.
+    localStorage.removeItem(SESSION_TOKEN_KEY)
+    if (!getSessionToken(baseUrl, store)) storeSessionToken(token, baseUrl, store)
+  } catch {}
+}
+
 export const SESSION_GENERATION_KEY = '__gau-session-generation'
 export const SESSION_USER_KEY = '__gau-session-user'
 const generations = new Map<string, number>()

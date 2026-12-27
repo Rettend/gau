@@ -193,6 +193,13 @@ export const auth = createAuth({
 })
 ```
 
+### session.acceptV1
+
+> **Type**: `boolean`
+> **Default**: `false`
+
+Accepts unexpired sessions from gau 1.x. The first refresh replaces each with a 2.0 session, whatever the `threshold` is. It needs the secret and algorithm that signed them. See [Keep people signed in](/guides/migrating-to-2/#keep-people-signed-in) when you upgrade.
+
 ## jwt
 
 Sessions are signed JWTs. These options control how gau signs them.

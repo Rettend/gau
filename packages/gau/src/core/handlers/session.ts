@@ -76,7 +76,8 @@ export function writeRefreshedSession(
 
   const writeRefresh = (headers: Headers) => {
     preventSharedCaching(headers)
-    if (refreshed.source === 'cookie') return headers.append('Set-Cookie', refreshed.cookie)
+    if (refreshed.source === 'cookie')
+      return refreshed.cookies.forEach((cookie) => headers.append('Set-Cookie', cookie))
     headers.set(REFRESHED_TOKEN_HEADER, refreshed.token)
     exposeRefreshedToken(headers)
   }

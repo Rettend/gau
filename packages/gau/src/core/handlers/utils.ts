@@ -1,5 +1,5 @@
 import type { Auth } from '../createAuth'
-import { cookieName, cookiePolicy, Cookies, CSRF_MAX_AGE, parseCookies } from '../cookies'
+import { cookiePolicy, Cookies, CSRF_MAX_AGE, parseCookies } from '../cookies'
 import { randomToken } from '../encoding'
 import { ErrorCodes, GauError } from '../errors'
 import { json, redirect } from '../response'
@@ -7,6 +7,7 @@ import { isTrustedOrigin } from '../origins'
 import { isEmailProvider } from '../providers'
 import { appURL, publicAuthURL } from '../publicURL'
 import { resolveRedirect } from '../redirect'
+import { getSessionTokenFromRequest } from '../utils'
 import { clearOAuthTransactions, storeOAuthTransaction } from './oauthTransaction'
 import { usesSessionExchange, validateClientChallenge } from './sessionExchange'
 
@@ -64,7 +65,8 @@ export async function prepareOAuthRedirect(
   const returnJson = url.searchParams.get('redirect') === 'false'
   const requestCookies = parseCookies(request.headers.get('Cookie'))
   const cookies = new Cookies(requestCookies, cookiePolicy(auth))
-  if (returnJson && cookies.get(cookieName(auth, 'session'))) rejectCrossSiteCookieStart(request, auth, url)
+  if (returnJson && getSessionTokenFromRequest(request, auth).source === 'cookie')
+    rejectCrossSiteCookieStart(request, auth, url)
 
   const redirectTo = readOAuthRedirect(url, auth) ?? '/'
   const promptParam = url.searchParams.get('prompt')

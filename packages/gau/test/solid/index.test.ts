@@ -110,6 +110,7 @@ describe('Solid 2 server integration', () => {
         source: 'cookie',
         token: 'new-token',
         cookie: `${SESSION_COOKIE_NAME}=new-token; Path=/; HttpOnly`,
+        cookies: [`${SESSION_COOKIE_NAME}=new-token; Path=/; HttpOnly`],
       }),
     })
     const stubHeaders = new Headers()

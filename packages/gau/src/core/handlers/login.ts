@@ -1,5 +1,5 @@
 import type { Auth } from '../createAuth'
-import { cookieName, cookiePolicy, Cookies, parseCookies, setSessionEpoch } from '../cookies'
+import { cookieName, cookiePolicy, Cookies, parseCookies, setSessionEpoch, V1_SESSION_COOKIE_NAME } from '../cookies'
 import { json } from '../response'
 import { ErrorCodes, GauError } from '../errors'
 import { reportObserverFailure } from '../hooks'
@@ -38,8 +38,11 @@ export async function handleSignOut(request: Request, auth: Auth): Promise<Respo
   }
   const requestCookies = parseCookies(request.headers.get('Cookie'))
   const cookies = new Cookies(requestCookies, cookiePolicy(auth))
-  cookies.delete(cookieName(auth, 'session'))
-  if (requestCookies.has(cookieName(auth, 'session'))) setSessionEpoch(auth, cookies)
+  const sessionName = cookieName(auth, 'session')
+  cookies.delete(sessionName)
+  const hasV1Cookie = auth.session.acceptV1 && requestCookies.has(V1_SESSION_COOKIE_NAME)
+  if (hasV1Cookie && sessionName !== V1_SESSION_COOKIE_NAME) cookies.delete(V1_SESSION_COOKIE_NAME)
+  if (hasV1Cookie || requestCookies.has(sessionName)) setSessionEpoch(auth, cookies)
   clearOAuthTransactions(auth, cookies, requestCookies)
   try {
     await auth.hooks.onSignOut?.({ request, auth, cookies, getServerSession })

@@ -1,4 +1,4 @@
-import type { JWK, JSONWebKeySet } from 'jose'
+import type { JWK, JSONWebKeySet, JWTHeaderParameters } from 'jose'
 import { base64url, calculateJwkThumbprint, exportJWK, importJWK, jwtVerify, SignJWT } from 'jose'
 import { GauConfigError } from './errors'
 
@@ -61,6 +61,26 @@ function keyRing(algorithm: 'ES256' | 'HS256', keys: (() => Promise<Key>)[]) {
     if (!keys.length) throw new GauConfigError('Set jwt.secret in createAuth().')
     return new Map((await Promise.all(keys.map((load) => load()))).map((key) => [key.kid, key]))
   })
+  async function check<T>(
+    token: string,
+    { iss, aud }: Claims,
+    select: (header: JWTHeaderParameters) => CryptoKey | undefined,
+  ): Promise<T | null> {
+    try {
+      const { payload } = await jwtVerify(
+        token,
+        (header) => {
+          const key = select(header)
+          if (!key) throw new Error('Unknown signing key')
+          return key
+        },
+        { algorithms: [algorithm], issuer: iss, audience: aud },
+      )
+      return payload as T
+    } catch {
+      return null
+    }
+  }
   return {
     /** Signs with the first key. */
     async sign(payload: Record<string, unknown>, { iss, aud, sub, ttl }: SignOptions = {}): Promise<string> {
@@ -71,22 +91,17 @@ function keyRing(algorithm: 'ES256' | 'HS256', keys: (() => Promise<Key>)[]) {
         .sign(key!.privateKey)
     },
     /** Returns null for any token that isn't valid now. Throws only when the secret itself is unusable. */
-    async verify<T>(token: string, { iss, aud }: Claims = {}): Promise<T | null> {
+    async verify<T>(token: string, claims: Claims = {}): Promise<T | null> {
       const available = await loadAll()
-      try {
-        const { payload } = await jwtVerify(
-          token,
-          ({ kid }) => {
-            const key = available.get(kid!)
-            if (!key) throw new Error('Unknown signing key')
-            return key.publicKey
-          },
-          { algorithms: [algorithm], issuer: iss, audience: aud },
-        )
-        return payload as T
-      } catch {
-        return null
+      return check<T>(token, claims, ({ kid }) => available.get(kid!)?.publicKey)
+    },
+    /** Like `verify`, but only for a token without a `kid`, which is tried against every key. */
+    async verifyWithoutKid<T>(token: string, claims: Claims = {}): Promise<T | null> {
+      for (const { publicKey } of (await loadAll()).values()) {
+        const payload = await check<T>(token, claims, (header) => ('kid' in header ? undefined : publicKey))
+        if (payload) return payload
       }
+      return null
     },
     async jwks(): Promise<JSONWebKeySet> {
       return { keys: [...(await loadAll()).values()].flatMap(({ jwk }) => (jwk ? [{ ...jwk }] : [])) }

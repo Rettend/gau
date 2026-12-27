@@ -52,7 +52,7 @@ it('pins the auth base to the page and isolates bearer tokens by origin, mount a
     await client.signOut()
   }
   expect(localStorage.getItem(sessionTokenKey(baseUrl))).toBe('alice-token')
-  expect(localStorage.getItem(SESSION_TOKEN_KEY)).toBe('unscoped')
+  expect(localStorage.getItem(SESSION_TOKEN_KEY)).toBeNull()
 
   const cookie = createAuthClient({ baseUrl: '/api/auth', tokenStore: storage() })
   const fetchMock = vi.mocked(fetch)

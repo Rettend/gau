@@ -84,6 +84,8 @@ export class Cookies {
 /** Cookie names for the default production configuration. */
 export const SESSION_COOKIE_NAME = '__Host-gau-session'
 export const SESSION_STASH_COOKIE_NAME = '__Host-gau-session-stash'
+/** The session cookie of gau 1.x, whatever the configuration. */
+export const V1_SESSION_COOKIE_NAME = '__gau-session-token'
 
 /** Resolve the cookie name for the effective auth configuration. */
 export function cookieName(

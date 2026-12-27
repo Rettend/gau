@@ -290,6 +290,7 @@ describe('SvelteKit session refresh', () => {
       refreshSession: vi.fn().mockResolvedValue({
         token: 'new-token',
         cookie: 'cookie-value',
+        cookies: ['cookie-value'],
         cookieName: SESSION_COOKIE_NAME,
         maxAge: 123,
         source: 'cookie',

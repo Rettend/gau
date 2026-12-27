@@ -13,7 +13,7 @@ import { canonicalBaseUrl, createTrustedOrigins, isTrustedRefreshResponse, isTru
 import { notifyListeners, setupClientPlugins } from '../shared/plugins'
 import { isRecord, readAuthJson, requestAuth, runAuthAction } from '../shared/request'
 import { isRejectedSession, requestSession } from '../shared/session'
-import { bumpSessionGeneration, clearSessionToken, getSessionToken, getSessionGeneration, generatePKCE, handleRefreshedToken, recordSessionUser, REFRESHED_TOKEN_HEADER, SESSION_GENERATION_KEY, SESSION_USER_KEY, sessionScope, sessionTokenKey, storeSessionToken } from '../token'
+import { bumpSessionGeneration, clearSessionToken, getSessionToken, getSessionGeneration, generatePKCE, handleRefreshedToken, moveV1SessionToken, recordSessionUser, REFRESHED_TOKEN_HEADER, SESSION_GENERATION_KEY, SESSION_USER_KEY, sessionScope, sessionTokenKey, storeSessionToken } from '../token'
 
 export {
   type SessionStrategy,
@@ -125,6 +125,7 @@ export function createAuthClient<const TAuth = unknown, const TPlugins extends C
   const pendingLink = createPendingLink(scope)
   const generation = () => getSessionGeneration(scope)
   const tokenKey = tokenMode ? sessionTokenKey(baseUrl) : null
+  if (tokenMode) moveV1SessionToken(baseUrl, tokenStore)
   const getToken = () => tokenMode ? getSessionToken(baseUrl, tokenStore) : null
   const initialSession = tokenMode ? undefined : session
   let sessionLoaded = initialSession !== undefined

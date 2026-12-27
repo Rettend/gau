@@ -48,8 +48,10 @@ This covers cases that a provider sign-in can't:
 import { auth } from './auth'
 
 const refreshed = await auth.refreshSession(request, { threshold: 0.5 })
-if (refreshed?.source === 'cookie')
-  response.headers.append('Set-Cookie', refreshed.cookie)
+if (refreshed?.source === 'cookie') {
+  for (const cookie of refreshed.cookies)
+    response.headers.append('Set-Cookie', cookie)
+}
 ```
 
 You can also pass the token string. The result's `source` then is `'token'`.
@@ -59,7 +61,7 @@ Options:
 - `ttl`: the lifetime of the new token in seconds. By default the new token keeps the original session's lifetime.
 - `threshold`: refresh only after this fraction of the lifetime has passed, a number between 0 and 1. A session without expiry is never refreshed when you set `threshold` without `ttl`.
 
-The result has the same fields as `issueSession`, plus `source`: `'cookie'`, `'bearer'` or `'token'`. Send the new cookie back for `'cookie'`, and give the new token to the client for `'bearer'`.
+The result has the same fields as `issueSession`, plus `source`: `'cookie'`, `'bearer'` or `'token'`. Send every entry in `cookies` back for `'cookie'`, and give the new token to the client for `'bearer'`.
 
 It returns `null` when the token is invalid or expired, the threshold hasn't been reached, the user was deleted, or the user's sessions were revoked.
 
